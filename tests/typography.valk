@@ -1,0 +1,123 @@
+use pdf
+
+test "All 14 standard Type1 fonts emit proper BaseFont and Encoding" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+
+    let fonts = Array[pdf.Font]{
+        pdf.Font.helvetica,
+        pdf.Font.helvetica_bold,
+        pdf.Font.helvetica_oblique,
+        pdf.Font.helvetica_bold_oblique,
+        pdf.Font.times_roman,
+        pdf.Font.times_bold,
+        pdf.Font.times_italic,
+        pdf.Font.times_bold_italic,
+        pdf.Font.courier,
+        pdf.Font.courier_bold,
+        pdf.Font.courier_oblique,
+        pdf.Font.courier_bold_oblique,
+        pdf.Font.symbol,
+        pdf.Font.zapf_dingbats
+    }
+
+    let y: float = 40.0
+    each fonts as f {
+        page.text(40.0, y, "Sample", pdf.TextStyle { font: f, size: 10.0 })
+        y += 14.0
+    }
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    assert(bytes.contains("/BaseFont /Helvetica /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Times-Roman /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Times-Bold /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Times-Italic /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Times-BoldItalic /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Courier /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Courier-Bold /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Courier-Oblique /Encoding /WinAnsiEncoding"))
+    assert(bytes.contains("/BaseFont /Courier-BoldOblique /Encoding /WinAnsiEncoding"))
+    // Symbol and ZapfDingbats use built-in encoding, not WinAnsiEncoding
+    assert(bytes.contains("/BaseFont /Symbol >>"))
+    assert(bytes.contains("/BaseFont /ZapfDingbats >>"))
+}
+
+test "Glyph width measurement for Helvetica, Times, and Courier" {
+    // Courier is monospace 600 units/em -> 10 chars at 10pt = 60pt
+    let cw = pdf.measure_text("0123456789", pdf.Font.courier, 10.0)
+    assert(cw > 59.99 && cw < 60.01)
+    assert(pdf.measure_text("iii", pdf.Font.courier, 12.0) == pdf.measure_text("WWW", pdf.Font.courier, 12.0))
+
+    // Helvetica is proportional: "iii" (3*222 = 666) is much narrower than "WWW" (3*944 = 2832)
+    let hi = pdf.measure_text("iii", pdf.Font.helvetica, 10.0)
+    let hw = pdf.measure_text("WWW", pdf.Font.helvetica, 10.0)
+    assert(hi > 6.65 && hi < 6.67)
+    assert(hw > 28.31 && hw < 28.33)
+    assert(hi < hw)
+
+    // Bold Helvetica is wider than regular Helvetica for uppercase 'A' (722 vs 667)
+    let reg_a = pdf.measure_text("A", pdf.Font.helvetica, 10.0)
+    let bold_a = pdf.measure_text("A", pdf.Font.helvetica_bold, 10.0)
+    assert(bold_a > reg_a)
+
+    // Times-Roman 'M' is 889 units/em
+    let tm = pdf.measure_text("M", pdf.Font.times_roman, 10.0)
+    assert(tm > 8.88 && tm < 8.90)
+}
+
+test "WinAnsi UTF-8 encoding and PDF literal string escaping" {
+    let encoded = pdf.encode_win_ansi("€100 — café résumé naïve £50 © • “hi” ’")
+    assert(encoded[0] == 0x80) // €
+    assert(encoded.contains("100 "))
+
+    // Verify specific WinAnsi bytes in generated PDF stream (octal escaped)
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+    page.text(50.0, 50.0, "Price: €99 — café (ok) \\path")
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    // € = 0x80 = \200, — = 0x97 = \227, é = 0xE9 = \351
+    assert(bytes.contains("(Price: \\20099 \\227 caf\\351 \\(ok\\) \\\\path) Tj"))
+}
+
+test "Text wrapping, explicit newlines, long words, and alignment" {
+    let text = "The quick brown fox jumps over the lazy dog.\n\nSecond paragraph."
+    let lines = pdf.wrap_text(text, 120.0, pdf.Font.helvetica, 10.0)
+    assert(lines.length >= 4)
+    each lines as line {
+        assert(pdf.measure_text(line, pdf.Font.helvetica, 10.0) <= 120.01)
+    }
+
+    // Long unbreakable word splits cleanly across lines
+    let long_lines = pdf.wrap_text("Supercalifragilisticexpialidocious", 50.0, pdf.Font.courier, 10.0)
+    assert(long_lines.length >= 4)
+    each long_lines as line {
+        assert(pdf.measure_text(line, pdf.Font.courier, 10.0) <= 50.01)
+    }
+
+    // Verify text_wrapped height and alignment coordinates
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+    let h = page.text_wrapped(50.0, 100.0, 100.0, "Hello world from Valk PDF layout", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 10.0
+        line_height: 1.4
+        align: pdf.TextAlign.center
+    })
+    assert(h > 14.0)
+
+    // Right-aligned courier: "ABCD" is 24pt wide in a 100pt box at x=50 -> starts at x=126
+    page.text_aligned(50.0, 200.0, 100.0, "ABCD", pdf.TextStyle {
+        font: pdf.Font.courier
+        size: 10.0
+        align: pdf.TextAlign.right
+    })
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("\n126 "))
+}

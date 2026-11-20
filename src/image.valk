@@ -1,0 +1,158 @@
+/// A handle to an image embedded in a `Document`, ready to draw on any page.
++ class ImageRef {
+    /// 1-based image resource identifier (`Im1`, `Im2`, ...).
+    ~ id: uint
+    /// Pixel width of the embedded image.
+    ~ width: uint
+    /// Pixel height of the embedded image.
+    ~ height: uint
+    /// Number of color channels (`1` = grayscale, `3` = RGB, `4` = RGBA/CMYK).
+    ~ channels: u8
+
+    static fn new(id: uint, width: uint, height: uint, channels: u8) ImageRef {
+        return ImageRef {
+            id: id
+            width: width
+            height: height
+            channels: channels
+        }
+    }
+
+    /// Returns the PDF XObject resource name (e.g. `"Im1"`).
+    + fn resource_name() String {
+        return "Im" + this.id
+    }
+}
+
+enum ImageKind : u8 {
+    jpeg (0)
+    raw (1)
+}
+
+class ImageEntry {
+    id: uint
+    kind: ImageKind
+    width: uint
+    height: uint
+    channels: u8
+    data: String
+    alpha: ?String (null)
+}
+
+struct JpegInfo {
+    width: uint
+    height: uint
+    channels: u8
+}
+
+/// Parses JPEG markers to extract width, height, and component count from SOF0/SOF1/SOF2.
+fn parse_jpeg_info(data: local &[u8]) JpegInfo !Error {
+    let len = data.length
+    if len < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        throw .invalid_image { message: "Not a valid JPEG image (missing SOI marker)" }
+    }
+    let pos: uint = 2
+    while pos < len {
+        // Find next 0xFF marker prefix
+        if data[pos] != 0xFF {
+            throw .invalid_image { message: "Malformed JPEG marker stream" }
+        }
+        while pos < len && data[pos] == 0xFF : pos++
+        if pos >= len : break
+        let marker = data[pos]
+        pos++
+
+        // End of image or start of scan without finding SOF
+        if marker == 0xD9 || marker == 0xDA {
+            break
+        }
+        // Standalone markers without length field (SOI, TEM, RST0..RST7)
+        if marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) {
+            continue
+        }
+
+        if pos + 2 > len {
+            throw .invalid_image { message: "Truncated JPEG segment length" }
+        }
+        let seg_len = (data[pos].to(uint) << 8) | data[pos + 1].to(uint)
+        if seg_len < 2 || pos + seg_len > len {
+            throw .invalid_image { message: "Invalid JPEG segment length" }
+        }
+
+        // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive)
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+            if seg_len < 8 {
+                throw .invalid_image { message: "Truncated JPEG SOF header" }
+            }
+            let precision = data[pos + 2]
+            if precision != 8 {
+                throw .invalid_image { message: "Unsupported JPEG bit precision (only 8-bit is supported)" }
+            }
+            let height = (data[pos + 3].to(uint) << 8) | data[pos + 4].to(uint)
+            let width = (data[pos + 5].to(uint) << 8) | data[pos + 6].to(uint)
+            let components = data[pos + 7]
+            if width == 0 || height == 0 {
+                throw .invalid_image { message: "JPEG has zero width or height" }
+            }
+            if components != 1 && components != 3 && components != 4 {
+                throw .invalid_image { message: "Unsupported JPEG component count" }
+            }
+            return JpegInfo { width: width, height: height, channels: components }
+        }
+
+        pos += seg_len
+    }
+    throw .invalid_image { message: "JPEG image missing SOF0/SOF1/SOF2 frame header" }
+}
+
+fn copy_slice_to_string(data: local &[u8]) String {
+    let buf = ByteBuffer.new(data.length)
+    buf.write(data)
+    return buf.into_string()
+}
+
+fn build_raw_image_entry(id: uint, width: uint, height: uint, channels: u8, pixels: local &[u8]) ImageEntry !Error {
+    if width == 0 || height == 0 {
+        throw .invalid_image { message: "Image width and height must be greater than zero" }
+    }
+    if channels != 1 && channels != 3 && channels != 4 {
+        throw .invalid_image { message: "Image channels must be 1 (Grayscale), 3 (RGB), or 4 (RGBA)" }
+    }
+    let pixel_count = width * height
+    let expected = pixel_count * channels.to(uint)
+    if pixels.length != expected {
+        throw .invalid_image { message: "Pixel buffer length does not match width * height * channels" }
+    }
+
+    if channels == 4 {
+        let rgb = ByteBuffer.new(pixel_count * 3)
+        let alpha = ByteBuffer.new(pixel_count)
+        let i: uint = 0
+        while i < expected {
+            rgb.write_byte(pixels[i])
+            rgb.write_byte(pixels[i + 1])
+            rgb.write_byte(pixels[i + 2])
+            alpha.write_byte(pixels[i + 3])
+            i += 4
+        }
+        return ImageEntry {
+            id: id
+            kind: ImageKind.raw
+            width: width
+            height: height
+            channels: 4
+            data: rgb.into_string()
+            alpha: alpha.into_string()
+        }
+    }
+
+    return ImageEntry {
+        id: id
+        kind: ImageKind.raw
+        width: width
+        height: height
+        channels: channels
+        data: copy_slice_to_string(pixels)
+        alpha: null
+    }
+}

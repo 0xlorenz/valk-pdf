@@ -1,0 +1,8 @@
+/// Thrown when building or writing a PDF fails.
+///
+/// - `invalid_image`: the supplied image bytes or dimensions are invalid or unsupported.
+/// - `invalid_argument`: a caller passed an invalid size, dimension, or option.
+/// - `io`: writing the PDF to a file or `io.Writer` failed.
++ error Error (invalid_image, invalid_argument, io) payload {
+    message: String ("")
+}

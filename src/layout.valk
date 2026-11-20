@@ -1,0 +1,151 @@
+/// Horizontal alignment for text and table cells.
++ enum TextAlign {
+    left
+    center
+    right
+}
+
+/// Styling options for rendered text.
++ struct TextStyle {
+    /// Standard PDF Type1 font to use.
+    + font: Font (Font.helvetica)
+    /// Font size in points.
+    + size: float (11.0)
+    /// Text fill color.
+    + color: Color (Color.black())
+    /// Line height multiplier applied to `size`.
+    + line_height: float (1.35)
+    /// Horizontal alignment within the target box.
+    + align: TextAlign (TextAlign.left)
+}
+
+/// Splits `text` into lines that fit within `max_width` points when rendered with `font` at `size`.
+///
+/// Explicit `\n` (and `\r\n`) breaks are preserved. Words wider than `max_width` are split across
+/// lines by UTF-8 character so text never overflows its container.
++ fn wrap_text(text: String, max_width: float, font: Font, size: float) Array[String] {
+    let lines = Array[String]{}
+    if text.length == 0 {
+        return lines
+    }
+    let paragraphs = split_lines(text)
+    each paragraphs as para {
+        if para.length == 0 {
+            lines.append("")
+            continue
+        }
+        if max_width <= 0.0 || measure_text(para, font, size) <= max_width {
+            lines.append(para)
+            continue
+        }
+        let words = split_words(para)
+        let current = ""
+        each words as word {
+            if current.length == 0 {
+                if measure_text(word, font, size) <= max_width {
+                    current = word
+                } else {
+                    let chunks = break_long_word(word, max_width, font, size)
+                    let ci: uint = 0
+                    while ci < chunks.length {
+                        if ci + 1 < chunks.length {
+                            lines.append(chunks[ci])
+                        } else {
+                            current = chunks[ci]
+                        }
+                        ci++
+                    }
+                }
+            } else {
+                let candidate = current + " " + word
+                if measure_text(candidate, font, size) <= max_width {
+                    current = candidate
+                } else {
+                    lines.append(current)
+                    if measure_text(word, font, size) <= max_width {
+                        current = word
+                    } else {
+                        let chunks = break_long_word(word, max_width, font, size)
+                        let ci: uint = 0
+                        while ci < chunks.length {
+                            if ci + 1 < chunks.length {
+                                lines.append(chunks[ci])
+                            } else {
+                                current = chunks[ci]
+                            }
+                            ci++
+                        }
+                    }
+                }
+            }
+        }
+        if current.length > 0 {
+            lines.append(current)
+        }
+    }
+    return lines
+}
+
+fn split_lines(text: String) Array[String] {
+    let result = Array[String]{}
+    let start: uint = 0
+    let i: uint = 0
+    let len = text.length
+    while i < len {
+        if text[i] == '\n' {
+            let end = (i > start && text[i - 1] == '\r') ? i - 1 : i
+            result.append(text.range(start, end - start))
+            start = i + 1
+        }
+        i++
+    }
+    let end = (len > start && text[len - 1] == '\r') ? len - 1 : len
+    result.append(text.range(start, end - start))
+    return result
+}
+
+fn split_words(para: String) Array[String] {
+    let words = Array[String]{}
+    let len = para.length
+    let i: uint = 0
+    while i < len {
+        while i < len && (para[i] == ' ' || para[i] == '\t') : i++
+        if i >= len : break
+        let start = i
+        while i < len && para[i] != ' ' && para[i] != '\t' : i++
+        words.append(para.range(start, i - start))
+    }
+    return words
+}
+
+fn break_long_word(word: String, max_width: float, font: Font, size: float) Array[String] {
+    let parts = Array[String]{}
+    let len = word.length
+    let start: uint = 0
+    let i: uint = 0
+    while i < len {
+        let step = utf8_char_len(word, i)
+        let next = i + step
+        let slice = word.range(start, next - start)
+        if next > start && i > start && measure_text(slice, font, size) > max_width {
+            parts.append(word.range(start, i - start))
+            start = i
+        }
+        i = next
+    }
+    if start < len {
+        parts.append(word.range(start, len - start))
+    }
+    return parts
+}
+
+fn utf8_char_len(s: String, index: uint) uint {
+    if index >= s.length : return 0
+    let b = s[index]
+    let step: uint = 1
+    if (b & 0xE0) == 0xC0 : step = 2
+    else if (b & 0xF0) == 0xE0 : step = 3
+    else if (b & 0xF8) == 0xF0 : step = 4
+    if index + step > s.length : return s.length - index
+    return step
+}

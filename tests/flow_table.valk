@@ -1,0 +1,128 @@
+use pdf
+
+test "Flow layout with headings, paragraphs, hr, spacer, and headers/footers" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(400.0, 300.0)
+        margins: pdf.Margins.uniform(30.0)
+        header_height: 20.0
+        footer_height: 20.0
+        header_text: "Quarterly Report"
+        footer_text: "Page {page} of {pages}"
+        compress: false
+    })
+
+    doc.heading("Executive Summary", 1)
+    doc.heading("Overview", 2)
+    doc.hr()
+    doc.spacer(6.0)
+
+    // Add enough paragraphs to spill across at least 2 pages
+    let i: uint = 0
+    while i < 12 {
+        doc.paragraph("This is paragraph #" + (i + 1) + " with enough text to wrap across multiple lines inside the narrow 340pt content box.")
+        i++
+    }
+
+    assert(doc.pages.length >= 2)
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(Quarterly Report) Tj"))
+    assert(bytes.contains("(Page 1 of " + doc.pages.length + ") Tj"))
+    assert(bytes.contains("(Page " + doc.pages.length + " of " + doc.pages.length + ") Tj"))
+}
+
+test "Custom header and footer closures receive page number and total pages" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a4()
+        header_height: 24.0
+        footer_height: 24.0
+        compress: false
+        header: fn(p: pdf.Page, num: uint, total: uint) {
+            p.text(50.0, 30.0, "CUSTOM-HDR-" + num + "/" + total)
+        }
+        footer: fn(p: pdf.Page, num: uint, total: uint) {
+            p.text(50.0, p.height - 40.0, "CUSTOM-FTR-" + num + "/" + total)
+        }
+    })
+    doc.heading("Page One")
+    doc.page_break()
+    doc.heading("Page Two")
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(CUSTOM-HDR-1/2) Tj"))
+    assert(bytes.contains("(CUSTOM-HDR-2/2) Tj"))
+    assert(bytes.contains("(CUSTOM-FTR-1/2) Tj"))
+    assert(bytes.contains("(CUSTOM-FTR-2/2) Tj"))
+}
+
+test "Table builder with fixed & proportional columns, wrapping, striping, and repeated headers across page breaks" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(420.0, 260.0)
+        margins: pdf.Margins.uniform(30.0)
+        compress: false
+    })
+
+    let tbl = pdf.Table.new()
+        .column("Item", 0.0, 3.0, pdf.TextAlign.left)
+        .column("Qty", 45.0, 0.0, pdf.TextAlign.right)
+        .column("Amount", 75.0, 0.0, pdf.TextAlign.right)
+
+    let i: uint = 1
+    while i <= 15 {
+        tbl.row(Array[String]{
+            "Line item #" + i + " with a longer description that wraps nicely inside the cell",
+            "" + i,
+            "€" + (i * 25) + ".00"
+        })
+        i++
+    }
+
+    doc.table(tbl.options)
+
+    assert(doc.pages.length >= 2)
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    // Count how many times the header label "(Item) Tj" appears: must match number of pages spanned!
+    let count: uint = 0
+    let pos: uint = 0
+    let needle = "(Item) Tj"
+    while true {
+        let found = bytes.index_of(needle, pos) ! break
+        count++
+        pos = found + needle.length
+    }
+    assert(count == doc.pages.length)
+}
+
+test "Table with repeat_header disabled draws header only once" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(420.0, 200.0)
+        margins: pdf.Margins.uniform(25.0)
+        compress: false
+    })
+
+    let opts = pdf.TableOptions {
+        columns: Array[pdf.Column]{
+            pdf.Column { header: "UNIQUE_HDR", weight: 2.0 },
+            pdf.Column { header: "Value", weight: 1.0, align: pdf.TextAlign.right }
+        }
+        repeat_header: false
+    }
+    let i: uint = 1
+    while i <= 12 {
+        opts.rows.append(Array[String]{ "Row " + i, "" + (i * 10) })
+        i++
+    }
+
+    doc.table(opts)
+    assert(doc.pages.length >= 2)
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    let first = bytes.index_of("(UNIQUE_HDR) Tj") !!
+    let second_exists = true
+    bytes.index_of("(UNIQUE_HDR) Tj", first + 1) ! { second_exists = false }
+    assert(!second_exists)
+}

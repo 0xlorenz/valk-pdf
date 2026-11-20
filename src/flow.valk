@@ -1,0 +1,115 @@
+extend Document {
+    /// Forces a page break, appending a new page and resetting `cursor_y` to `content_top()`.
+    + fn page_break() Page {
+        return this.add_page()
+    }
+
+    /// Ensures at least `height` points remain on the current page, breaking to a new page if needed.
+    + fn ensure_space(height: float) Page {
+        let page = this.current_page()
+        if this.cursor_y + height > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+            return this.add_page()
+        }
+        return page
+    }
+
+    /// Advances the flow cursor downward by `pt` points.
+    + fn spacer(pt: float) {
+        if pt <= 0.0 : return
+        this.current_page()
+        this.cursor_y += pt
+    }
+
+    /// Draws a horizontal rule across the content width and advances the flow cursor.
+    + fn hr(color: Color (Color.hex(0xCBD5E1)), thickness: float (0.75), space_before: float (6.0), space_after: float (6.0)) {
+        let total = space_before + thickness + space_after
+        let page = this.ensure_space(total)
+        let y = this.cursor_y + space_before + thickness / 2.0
+        let x1 = this.content_left()
+        let x2 = x1 + this.content_width()
+        page.line(x1, y, x2, y, color, thickness)
+        this.cursor_y += total
+    }
+
+    /// Adds a heading at `level` (`1` = largest, `2`, `3`, `4`+) and advances the flow cursor.
+    + fn heading(text: String, level: uint (1), color: ?Color (null), align: TextAlign (TextAlign.left)) {
+        let size: float = 11.0
+        let space_before: float = 6.0
+        let space_after: float = 4.0
+        if level <= 1 {
+            size = 20.0
+            space_before = 12.0
+            space_after = 8.0
+        } else if level == 2 {
+            size = 15.0
+            space_before = 10.0
+            space_after = 6.0
+        } else if level == 3 {
+            size = 12.5
+            space_before = 8.0
+            space_after = 4.0
+        }
+
+        let style = TextStyle {
+            font: Font.helvetica_bold
+            size: size
+            color: color ?? Color.hex(0x0F172A)
+            line_height: 1.25
+            align: align
+        }
+
+        this.current_page()
+        let top_pad = this.cursor_y > this.content_top() + 0.01 ? space_before : 0.0
+        let cw = this.content_width()
+        let lines = wrap_text(text, cw, style.font, style.size)
+        let step = style.size * style.line_height
+        let block_h = lines.length.to(float) * step
+
+        let page = this.ensure_space(top_pad + block_h + space_after)
+        if this.cursor_y <= this.content_top() + 0.01 {
+            top_pad = 0.0
+        }
+        this.cursor_y += top_pad
+        each lines as line {
+            if line.length > 0 {
+                page.text_aligned(this.content_left(), this.cursor_y, cw, line, style)
+            }
+            this.cursor_y += step
+        }
+        this.cursor_y += space_after
+    }
+
+    /// Flows wrapped paragraph text across one or more pages, breaking cleanly between lines.
+    + fn paragraph(text: String, style: TextStyle (TextStyle{}), space_after: float (8.0)) {
+        let page = this.current_page()
+        let cw = this.content_width()
+        let lines = wrap_text(text, cw, style.font, style.size)
+        let step = style.size * style.line_height
+
+        each lines as line {
+            if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                page = this.add_page()
+            }
+            if line.length > 0 {
+                page.text_aligned(this.content_left(), this.cursor_y, cw, line, style)
+            }
+            this.cursor_y += step
+        }
+        this.cursor_y += space_after
+    }
+
+    /// Places an embedded image in the document flow with automatic page breaking and alignment.
+    + fn image(img: ImageRef, width: float, height: float, align: TextAlign (TextAlign.left), space_after: float (8.0)) {
+        if width <= 0.0 || height <= 0.0 : return
+        let page = this.ensure_space(height)
+        let cw = this.content_width()
+        let x = this.content_left()
+        if align == TextAlign.center {
+            x = x + (cw - width) / 2.0
+        } else if align == TextAlign.right {
+            x = x + cw - width
+        }
+        page.image(img, x, this.cursor_y, width, height)
+        this.cursor_y += height + space_after
+    }
+}

@@ -1,0 +1,154 @@
+use pdf
+
+fn make_logo_rgba() String {
+    // 16x16 rounded gradient badge with transparent corners (RGBA)
+    let buf = ByteBuffer.new(16 * 16 * 4)
+    let y: uint = 0
+    while y < 16 {
+        let x: uint = 0
+        while x < 16 {
+            let corner = (x < 2 || x > 13) && (y < 2 || y > 13)
+            let r = (30 + x * 4).to(u8)
+            let g = (64 + y * 6).to(u8)
+            let b: u8 = 235
+            let a: u8 = corner ? 0 : 255
+            buf.write_byte(r)
+            buf.write_byte(g)
+            buf.write_byte(b)
+            buf.write_byte(a)
+            x++
+        }
+        y++
+    }
+    return buf.into_string()
+}
+
+fn main() {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a4()
+        margins: pdf.Margins { top: 48.0, right: 48.0, bottom: 52.0, left: 48.0 }
+        header_height: 20.0
+        footer_height: 24.0
+        metadata: pdf.Metadata {
+            title: "Invoice #INV-2026-042"
+            author: "Acme Studio BV"
+            subject: "Consulting & Software Engineering Services"
+            creator: "valk-pdf"
+        }
+        footer: fn(page: pdf.Page, num: uint, total: uint) {
+            let y = page.height - 44.0
+            page.line(48.0, y - 6.0, page.width - 48.0, y - 6.0, pdf.Color.hex(0xE2E8F0), 0.75)
+            page.text(48.0, y, "Acme Studio BV • Amsterdam, NL • VAT NL001234567B01", pdf.TextStyle {
+                font: pdf.Font.helvetica
+                size: 8.0
+                color: pdf.Color.hex(0x64748B)
+            })
+            page.text_aligned(48.0, y, page.width - 96.0, "Page " + num + " of " + total, pdf.TextStyle {
+                font: pdf.Font.helvetica
+                size: 8.0
+                color: pdf.Color.hex(0x64748B)
+                align: pdf.TextAlign.right
+            })
+        }
+    })
+
+    let logo = doc.embed_pixels(16, 16, 4, make_logo_rgba()) ! panic(E.message)
+    let page = doc.add_page()
+
+    // Top brand header bar
+    page.image(logo, 48.0, 48.0, 28.0, 28.0)
+    page.text(84.0, 50.0, "Acme Studio", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 16.0
+        color: pdf.Color.hex(0x0F172A)
+    })
+    page.text(84.0, 68.0, "Software Engineering & Design", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0x64748B)
+    })
+
+    page.text_aligned(48.0, 50.0, doc.content_width(), "INVOICE", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 22.0
+        color: pdf.Color.hex(0x1E293B)
+        align: pdf.TextAlign.right
+    })
+
+    // Billing metadata card
+    let card_y: float = 96.0
+    page.rounded_rect(48.0, card_y, doc.content_width(), 68.0, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    page.text(62.0, card_y + 12.0, "BILL TO", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.0
+        color: pdf.Color.hex(0x64748B)
+    })
+    page.text(62.0, card_y + 25.0, "Nordic Cloud GmbH", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 11.0
+        color: pdf.Color.hex(0x0F172A)
+    })
+    page.text(62.0, card_y + 40.0, "Friedrichstraße 123, 10117 Berlin", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.5
+        color: pdf.Color.hex(0x475569)
+    })
+
+    let meta_x = page.width - 210.0
+    page.text(meta_x, card_y + 14.0, "Invoice No:", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 9.0, color: pdf.Color.hex(0x64748B) })
+    page.text(meta_x + 70.0, card_y + 14.0, "INV-2026-042", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x0F172A) })
+    page.text(meta_x, card_y + 30.0, "Issue Date:", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 9.0, color: pdf.Color.hex(0x64748B) })
+    page.text(meta_x + 70.0, card_y + 30.0, "2026-11-20", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x0F172A) })
+    page.text(meta_x, card_y + 46.0, "Due Date:", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 9.0, color: pdf.Color.hex(0x64748B) })
+    page.text(meta_x + 70.0, card_y + 46.0, "2026-12-20", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x0F172A) })
+
+    // Continue with flow layout below the card
+    doc.cursor_y = card_y + 84.0
+
+    let tbl = pdf.Table.new()
+        .column("Description", 0.0, 3.2, pdf.TextAlign.left)
+        .column("Qty", 50.0, 0.0, pdf.TextAlign.right)
+        .column("Unit Price", 85.0, 0.0, pdf.TextAlign.right)
+        .column("Total", 85.0, 0.0, pdf.TextAlign.right)
+        .row(Array[String]{ "Backend API Architecture & Performance Audit — Core Services", "16 h", "€140.00", "€2,240.00" })
+        .row(Array[String]{ "Automated PDF Report Pipeline Implementation (valk-pdf)", "12 h", "€140.00", "€1,680.00" })
+        .row(Array[String]{ "Load Testing, Profiling & Deployment Documentation", "6 h", "€125.00", "€750.00" })
+        .row(Array[String]{ "Cloud Infrastructure Advisory — Q4 Review", "4 h", "€150.00", "€600.00" })
+
+    doc.table(tbl.options)
+
+    // Summary totals box aligned right
+    let sum_w: float = 220.0
+    let sum_x = doc.content_left() + doc.content_width() - sum_w
+    let sum_page = doc.ensure_space(80.0)
+    let sy = doc.cursor_y + 4.0
+
+    sum_page.text(sum_x, sy, "Subtotal", pdf.TextStyle { font: pdf.Font.helvetica, size: 10.0, color: pdf.Color.hex(0x475569) })
+    sum_page.text_aligned(sum_x, sy, sum_w, "€5,270.00", pdf.TextStyle { font: pdf.Font.helvetica, size: 10.0, align: pdf.TextAlign.right })
+    sy += 18.0
+    sum_page.text(sum_x, sy, "VAT (21%)", pdf.TextStyle { font: pdf.Font.helvetica, size: 10.0, color: pdf.Color.hex(0x475569) })
+    sum_page.text_aligned(sum_x, sy, sum_w, "€1,106.70", pdf.TextStyle { font: pdf.Font.helvetica, size: 10.0, align: pdf.TextAlign.right })
+    sy += 16.0
+    sum_page.line(sum_x, sy, sum_x + sum_w, sy, pdf.Color.hex(0x1E293B), 1.0)
+    sy += 8.0
+    sum_page.text(sum_x, sy, "Total Due", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 12.0, color: pdf.Color.hex(0x0F172A) })
+    sum_page.text_aligned(sum_x, sy, sum_w, "€6,376.70", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 12.0, color: pdf.Color.hex(0x2563EB), align: pdf.TextAlign.right })
+
+    doc.cursor_y = sy + 36.0
+    doc.hr()
+    doc.heading("Payment Instructions", 3)
+    doc.paragraph("Please remit payment within 30 days referencing invoice INV-2026-042. Thank you for your business!", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.5
+        color: pdf.Color.hex(0x475569)
+    })
+
+    let out_path = "/tmp/valk-pdf-sample-invoice.pdf"
+    doc.write_file(out_path) ! panic(E.message)
+    let bytes = doc.to_bytes()
+    println("Generated sample invoice PDF: " + out_path + " (" + bytes.length + " bytes, " + doc.pages.length + " page)")
+}

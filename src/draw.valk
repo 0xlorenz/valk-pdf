@@ -1,0 +1,185 @@
+/// An RGB color with channels in `0.0..1.0`.
++ struct Color {
+    /// Red channel (`0.0..1.0`).
+    + r: float (0.0)
+    /// Green channel (`0.0..1.0`).
+    + g: float (0.0)
+    /// Blue channel (`0.0..1.0`).
+    + b: float (0.0)
+
+    /// Creates a color from 8-bit RGB channels (`0..255`).
+    + static fn rgb(r: u8, g: u8, b: u8) Color {
+        return Color {
+            r: r.to(float) / 255.0
+            g: g.to(float) / 255.0
+            b: b.to(float) / 255.0
+        }
+    }
+
+    /// Creates a color from normalized floating-point RGB channels (`0.0..1.0`).
+    + static fn rgb_f(r: float, g: float, b: float) Color {
+        return Color {
+            r: clamp01(r)
+            g: clamp01(g)
+            b: clamp01(b)
+        }
+    }
+
+    /// Creates a color from a 24-bit `0xRRGGBB` value.
+    + static fn hex(value: u32) Color {
+        let r = ((value >> 16) & 0xFF).to(u8)
+        let g = ((value >> 8) & 0xFF).to(u8)
+        let b = (value & 0xFF).to(u8)
+        return Color.rgb(r, g, b)
+    }
+
+    /// Creates a grayscale color from `0.0` (black) to `1.0` (white).
+    + static fn gray(v: float) Color {
+        let c = clamp01(v)
+        return Color { r: c, g: c, b: c }
+    }
+
+    /// Solid black (`#000000`).
+    + static fn black() Color { return Color { r: 0.0, g: 0.0, b: 0.0 } }
+    /// Solid white (`#FFFFFF`).
+    + static fn white() Color { return Color { r: 1.0, g: 1.0, b: 1.0 } }
+    /// Dark gray (`#333333`).
+    + static fn dark_gray() Color { return Color.hex(0x333333) }
+    /// Light gray (`#E5E7EB`).
+    + static fn light_gray() Color { return Color.hex(0xE5E7EB) }
+    /// Red (`#DC2626`).
+    + static fn red() Color { return Color.hex(0xDC2626) }
+    /// Green (`#16A34A`).
+    + static fn green() Color { return Color.hex(0x16A34A) }
+    /// Blue (`#2563EB`).
+    + static fn blue() Color { return Color.hex(0x2563EB) }
+}
+
+/// Stroke, fill, dash, and opacity settings for vector drawing primitives.
++ struct DrawStyle {
+    /// Stroke color; `null` disables stroking.
+    + stroke_color: ?Color (null)
+    /// Fill color; `null` disables filling.
+    + fill_color: ?Color (null)
+    /// Stroke width in points.
+    + line_width: float (1.0)
+    /// Dash pattern lengths in points (empty for a solid stroke).
+    + dash: Array[float] (.{})
+    /// Starting offset into the dash pattern in points.
+    + dash_phase: float (0.0)
+    /// Fill opacity (`0.0..1.0`).
+    + fill_opacity: float (1.0)
+    /// Stroke opacity (`0.0..1.0`).
+    + stroke_opacity: float (1.0)
+    /// Line cap style: `0` = butt, `1` = round, `2` = projecting square.
+    + line_cap: u8 (0)
+    /// Line join style: `0` = miter, `1` = round, `2` = bevel.
+    + line_join: u8 (0)
+}
+
+enum PathOp : u8 {
+    move_to (0)
+    line_to (1)
+    curve_to (2)
+    close (3)
+}
+
+struct PathSegment {
+    op: PathOp
+    x1: float (0.0)
+    y1: float (0.0)
+    x2: float (0.0)
+    y2: float (0.0)
+    x3: float (0.0)
+    y3: float (0.0)
+}
+
+/// A sequence of vector path commands in top-left page coordinates.
++ class Path {
+    segments: Array[PathSegment] (.{})
+
+    /// Creates an empty vector path.
+    + static fn new() Path {
+        return Path {}
+    }
+
+    /// Starts a new subpath at `(x, y)`.
+    + fn move_to(x: float, y: float) Path {
+        this.segments.append(PathSegment { op: PathOp.move_to, x1: x, y1: y })
+        return this
+    }
+
+    /// Appends a straight line segment to `(x, y)`.
+    + fn line_to(x: float, y: float) Path {
+        this.segments.append(PathSegment { op: PathOp.line_to, x1: x, y1: y })
+        return this
+    }
+
+    /// Appends a cubic Bezier curve with control points `(cx1, cy1)` and `(cx2, cy2)` to `(x, y)`.
+    + fn curve_to(cx1: float, cy1: float, cx2: float, cy2: float, x: float, y: float) Path {
+        this.segments.append(PathSegment {
+            op: PathOp.curve_to
+            x1: cx1, y1: cy1
+            x2: cx2, y2: cy2
+            x3: x, y3: y
+        })
+        return this
+    }
+
+    /// Closes the current subpath back to its starting point.
+    + fn close() Path {
+        this.segments.append(PathSegment { op: PathOp.close })
+        return this
+    }
+}
+
+fn clamp01(v: float) float {
+    if v < 0.0 : return 0.0
+    if v > 1.0 : return 1.0
+    return v
+}
+
+/// Formats a floating-point number cleanly for PDF content streams (no scientific notation).
+fn write_pdf_num(out: ByteBuffer, v: float) {
+    if v != v || v > 1e15 || v < -1e15 {
+        out.write_byte('0')
+        return
+    }
+    if v > -0.00005 && v < 0.00005 {
+        out.write_byte('0')
+        return
+    }
+    out.write_f64_ascii(v, 4, true)
+}
+
+fn write_fill_color(out: ByteBuffer, c: Color) {
+    write_pdf_num(out, clamp01(c.r))
+    out.write_byte(' ')
+    write_pdf_num(out, clamp01(c.g))
+    out.write_byte(' ')
+    write_pdf_num(out, clamp01(c.b))
+    out.write(" rg\n")
+}
+
+fn write_stroke_color(out: ByteBuffer, c: Color) {
+    write_pdf_num(out, clamp01(c.r))
+    out.write_byte(' ')
+    write_pdf_num(out, clamp01(c.g))
+    out.write_byte(' ')
+    write_pdf_num(out, clamp01(c.b))
+    out.write(" RG\n")
+}
+
+fn write_dash_pattern(out: ByteBuffer, dash: Array[float], phase: float) {
+    if dash.length == 0 : return
+    out.write_byte('[')
+    let i: uint = 0
+    while i < dash.length {
+        if i > 0 : out.write_byte(' ')
+        write_pdf_num(out, dash[i])
+        i++
+    }
+    out.write("] ")
+    write_pdf_num(out, phase)
+    out.write(" d\n")
+}

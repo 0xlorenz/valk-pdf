@@ -1,0 +1,394 @@
+/// Dimensions of a PDF page in points (`1 pt = 1/72 inch`).
++ struct PageSize {
+    /// Page width in points.
+    + width: float (595.28)
+    /// Page height in points.
+    + height: float (841.89)
+
+    /// ISO A4 (`595.28 x 841.89 pt`, `210 x 297 mm`).
+    + static fn a4() PageSize {
+        return PageSize { width: 595.28, height: 841.89 }
+    }
+
+    /// US Letter (`612 x 792 pt`, `8.5 x 11 in`).
+    + static fn letter() PageSize {
+        return PageSize { width: 612.0, height: 792.0 }
+    }
+
+    /// US Legal (`612 x 1008 pt`, `8.5 x 14 in`).
+    + static fn legal() PageSize {
+        return PageSize { width: 612.0, height: 1008.0 }
+    }
+
+    /// Custom page dimensions in points.
+    + static fn custom(width: float, height: float) PageSize {
+        return PageSize { width: width, height: height }
+    }
+
+    /// Returns a landscape orientation of this size (`width >= height`).
+    + fn landscape() PageSize {
+        if this.width >= this.height : return this
+        return PageSize { width: this.height, height: this.width }
+    }
+
+    /// Returns a portrait orientation of this size (`height >= width`).
+    + fn portrait() PageSize {
+        if this.height >= this.width : return this
+        return PageSize { width: this.height, height: this.width }
+    }
+}
+
+/// Page margins in points (`1 pt = 1/72 inch`).
++ struct Margins {
+    + top: float (50.0)
+    + right: float (50.0)
+    + bottom: float (50.0)
+    + left: float (50.0)
+
+    /// Equal margin on all four sides.
+    + static fn uniform(v: float) Margins {
+        return Margins { top: v, right: v, bottom: v, left: v }
+    }
+
+    /// Separate vertical (`top`/`bottom`) and horizontal (`left`/`right`) margins.
+    + static fn symmetric(vertical: float, horizontal: float) Margins {
+        return Margins { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+    }
+}
+
+struct ExtGStateEntry {
+    id: uint
+    fill_opacity: float
+    stroke_opacity: float
+}
+
+// Bezier approximation factor for a 90-degree circular arc: 4 * (sqrt(2) - 1) / 3
+value BEZIER_CIRCLE_K (0.5522847498)
+
+/// A single page in a PDF document.
+///
+/// All coordinates use a **top-left origin**: `(0, 0)` is the top-left corner of the page,
+/// `x` increases to the right, and `y` increases downward, measured in points (`1 pt = 1/72 inch`).
++ class Page {
+    /// Page width in points.
+    ~ width: float
+    /// Page height in points.
+    ~ height: float
+    /// 1-based page number within the document.
+    ~ number: uint
+
+    stream: ByteBuffer
+    used_fonts: [bool x 14] ({ false... })
+    used_images: Array[uint] (.{})
+    ext_gstates: Array[ExtGStateEntry] (.{})
+
+    static fn new(size: PageSize, number: uint) Page {
+        return Page {
+            width: size.width
+            height: size.height
+            number: number
+            stream: ByteBuffer.new(512)
+        }
+    }
+
+    fn pdf_y(y: float) float {
+        return this.height - y
+    }
+
+    fn mark_font(font: Font) {
+        this.used_fonts[font.to(uint)] = true
+    }
+
+    fn mark_image(id: uint) {
+        each this.used_images as existing {
+            if existing == id : return
+        }
+        this.used_images.append(id)
+    }
+
+    fn ensure_opacity_state(fill_opacity: float, stroke_opacity: float) ?uint {
+        let fo = clamp01(fill_opacity)
+        let so = clamp01(stroke_opacity)
+        if fo >= 0.9999 && so >= 0.9999 : return null
+        each this.ext_gstates as gs {
+            let df = gs.fill_opacity - fo
+            let ds = gs.stroke_opacity - so
+            if df > -0.0005 && df < 0.0005 && ds > -0.0005 && ds < 0.0005 {
+                return gs.id
+            }
+        }
+        let id = this.ext_gstates.length + 1
+        this.ext_gstates.append(ExtGStateEntry {
+            id: id
+            fill_opacity: fo
+            stroke_opacity: so
+        })
+        return id
+    }
+
+    /// Draws a single line of `text` with its top-left corner at `(x, y)`.
+    + fn text(x: float, y: float, text: String, style: TextStyle (TextStyle{})) {
+        if text.length == 0 : return
+        this.mark_font(style.font)
+        let encoded = font_uses_win_ansi(style.font) ? encode_win_ansi(text) : text
+        let baseline_y = this.pdf_y(y + style.size * 0.8)
+
+        let out = this.stream
+        out.write("q\n")
+        write_fill_color(out, style.color)
+        out.write("BT\n/")
+        out.write(font_resource_name(style.font))
+        out.write_byte(' ')
+        write_pdf_num(out, style.size)
+        out.write(" Tf\n")
+        write_pdf_num(out, x)
+        out.write_byte(' ')
+        write_pdf_num(out, baseline_y)
+        out.write(" Td\n")
+        write_pdf_literal_string(out, encoded)
+        out.write(" Tj\nET\nQ\n")
+    }
+
+    /// Draws a single line of `text` aligned horizontally within `[x, x + width]`.
+    + fn text_aligned(x: float, y: float, width: float, text: String, style: TextStyle (TextStyle{})) {
+        if text.length == 0 : return
+        let tx = x
+        if style.align == TextAlign.center {
+            let w = measure_text(text, style.font, style.size)
+            tx = x + (width - w) / 2.0
+        } else if style.align == TextAlign.right {
+            let w = measure_text(text, style.font, style.size)
+            tx = x + width - w
+        }
+        this.text(tx, y, text, style)
+    }
+
+    /// Wraps and draws `text` inside a box of `width` points starting at `(x, y)`.
+    ///
+    /// Returns the total vertical height consumed in points.
+    + fn text_wrapped(x: float, y: float, width: float, text: String, style: TextStyle (TextStyle{})) float {
+        let lines = wrap_text(text, width, style.font, style.size)
+        let step = style.size * style.line_height
+        let cy = y
+        each lines as line {
+            if line.length > 0 {
+                this.text_aligned(x, cy, width, line, style)
+            }
+            cy += step
+        }
+        return lines.length.to(float) * step
+    }
+
+    /// Draws a straight line from `(x1, y1)` to `(x2, y2)`.
+    + fn line(x1: float, y1: float, x2: float, y2: float, color: Color (Color.black()), line_width: float (1.0), dash: Array[float] (.{}), opacity: float (1.0)) {
+        let out = this.stream
+        out.write("q\n")
+        let gs = this.ensure_opacity_state(1.0, opacity)
+        if isset(gs) {
+            out.write("/GS")
+            out.write_uint_ascii(gs)
+            out.write(" gs\n")
+        }
+        write_stroke_color(out, color)
+        write_pdf_num(out, line_width)
+        out.write(" w\n")
+        write_dash_pattern(out, dash, 0.0)
+        write_pdf_num(out, x1)
+        out.write_byte(' ')
+        write_pdf_num(out, this.pdf_y(y1))
+        out.write(" m\n")
+        write_pdf_num(out, x2)
+        out.write_byte(' ')
+        write_pdf_num(out, this.pdf_y(y2))
+        out.write(" l\nS\nQ\n")
+    }
+
+    /// Draws a rectangle with top-left corner `(x, y)`, width `w`, and height `h`.
+    + fn rect(x: float, y: float, w: float, h: float, style: DrawStyle) {
+        let has_fill = isset(style.fill_color)
+        let has_stroke = isset(style.stroke_color)
+        if !has_fill && !has_stroke : return
+
+        let out = this.stream
+        out.write("q\n")
+        this.apply_draw_style(style)
+        write_pdf_num(out, x)
+        out.write_byte(' ')
+        write_pdf_num(out, this.pdf_y(y + h))
+        out.write_byte(' ')
+        write_pdf_num(out, w)
+        out.write_byte(' ')
+        write_pdf_num(out, h)
+        out.write(" re\n")
+        this.paint_path(has_fill, has_stroke)
+        out.write("Q\n")
+    }
+
+    /// Convenience helper for drawing a solid filled rectangle.
+    + fn filled_rect(x: float, y: float, w: float, h: float, color: Color, opacity: float (1.0)) {
+        this.rect(x, y, w, h, DrawStyle {
+            fill_color: color
+            fill_opacity: opacity
+        })
+    }
+
+    /// Convenience helper for drawing a stroked rectangle outline.
+    + fn stroked_rect(x: float, y: float, w: float, h: float, color: Color, line_width: float (1.0)) {
+        this.rect(x, y, w, h, DrawStyle {
+            stroke_color: color
+            line_width: line_width
+        })
+    }
+
+    /// Draws a rectangle with rounded corners of `radius` points.
+    + fn rounded_rect(x: float, y: float, w: float, h: float, radius: float, style: DrawStyle) {
+        let has_fill = isset(style.fill_color)
+        let has_stroke = isset(style.stroke_color)
+        if !has_fill && !has_stroke : return
+
+        let r = radius
+        if r < 0.0 : r = 0.0
+        if r > w / 2.0 : r = w / 2.0
+        if r > h / 2.0 : r = h / 2.0
+        if r <= 0.0001 {
+            this.rect(x, y, w, h, style)
+            return
+        }
+
+        let k = r * BEZIER_CIRCLE_K
+        let left = x
+        let right = x + w
+        let top = y
+        let bottom = y + h
+
+        let p = Path.new()
+        p.move_to(left + r, top)
+        p.line_to(right - r, top)
+        p.curve_to(right - r + k, top, right, top + r - k, right, top + r)
+        p.line_to(right, bottom - r)
+        p.curve_to(right, bottom - r + k, right - r + k, bottom, right - r, bottom)
+        p.line_to(left + r, bottom)
+        p.curve_to(left + r - k, bottom, left, bottom - r + k, left, bottom - r)
+        p.line_to(left, top + r)
+        p.curve_to(left, top + r - k, left + r - k, top, left + r, top)
+        p.close()
+        this.path(p, style)
+    }
+
+    /// Draws a circle centered at `(cx, cy)` with `radius` points.
+    + fn circle(cx: float, cy: float, radius: float, style: DrawStyle) {
+        if radius <= 0.0 : return
+        let k = radius * BEZIER_CIRCLE_K
+        let p = Path.new()
+        p.move_to(cx + radius, cy)
+        p.curve_to(cx + radius, cy + k, cx + k, cy + radius, cx, cy + radius)
+        p.curve_to(cx - k, cy + radius, cx - radius, cy + k, cx - radius, cy)
+        p.curve_to(cx - radius, cy - k, cx - k, cy - radius, cx, cy - radius)
+        p.curve_to(cx + k, cy - radius, cx + radius, cy - k, cx + radius, cy)
+        p.close()
+        this.path(p, style)
+    }
+
+    /// Draws a custom vector `Path` using `style`.
+    + fn path(p: Path, style: DrawStyle) {
+        let has_fill = isset(style.fill_color)
+        let has_stroke = isset(style.stroke_color)
+        if (!has_fill && !has_stroke) || p.segments.length == 0 : return
+
+        let out = this.stream
+        out.write("q\n")
+        this.apply_draw_style(style)
+        each p.segments as seg {
+            match seg.op {
+                PathOp.move_to => {
+                    write_pdf_num(out, seg.x1)
+                    out.write_byte(' ')
+                    write_pdf_num(out, this.pdf_y(seg.y1))
+                    out.write(" m\n")
+                }
+                PathOp.line_to => {
+                    write_pdf_num(out, seg.x1)
+                    out.write_byte(' ')
+                    write_pdf_num(out, this.pdf_y(seg.y1))
+                    out.write(" l\n")
+                }
+                PathOp.curve_to => {
+                    write_pdf_num(out, seg.x1)
+                    out.write_byte(' ')
+                    write_pdf_num(out, this.pdf_y(seg.y1))
+                    out.write_byte(' ')
+                    write_pdf_num(out, seg.x2)
+                    out.write_byte(' ')
+                    write_pdf_num(out, this.pdf_y(seg.y2))
+                    out.write_byte(' ')
+                    write_pdf_num(out, seg.x3)
+                    out.write_byte(' ')
+                    write_pdf_num(out, this.pdf_y(seg.y3))
+                    out.write(" c\n")
+                }
+                PathOp.close => {
+                    out.write("h\n")
+                }
+            }
+        }
+        this.paint_path(has_fill, has_stroke)
+        out.write("Q\n")
+    }
+
+    /// Draws an embedded image at top-left `(x, y)` scaled to `width` by `height` points.
+    + fn image(img: ImageRef, x: float, y: float, width: float, height: float) {
+        if width <= 0.0 || height <= 0.0 : return
+        this.mark_image(img.id)
+        let out = this.stream
+        out.write("q\n")
+        write_pdf_num(out, width)
+        out.write(" 0 0 ")
+        write_pdf_num(out, height)
+        out.write_byte(' ')
+        write_pdf_num(out, x)
+        out.write_byte(' ')
+        write_pdf_num(out, this.pdf_y(y + height))
+        out.write(" cm\n/")
+        out.write(img.resource_name())
+        out.write(" Do\nQ\n")
+    }
+
+    fn apply_draw_style(style: DrawStyle) {
+        let out = this.stream
+        let gs = this.ensure_opacity_state(style.fill_opacity, style.stroke_opacity)
+        if isset(gs) {
+            out.write("/GS")
+            out.write_uint_ascii(gs)
+            out.write(" gs\n")
+        }
+        let fc = style.fill_color
+        if isset(fc) {
+            write_fill_color(out, fc)
+        }
+        let sc = style.stroke_color
+        if isset(sc) {
+            write_stroke_color(out, sc)
+            write_pdf_num(out, style.line_width)
+            out.write(" w\n")
+            if style.line_cap <= 2 && style.line_cap > 0 {
+                out.write_uint_ascii(style.line_cap.to(uint))
+                out.write(" J\n")
+            }
+            if style.line_join <= 2 && style.line_join > 0 {
+                out.write_uint_ascii(style.line_join.to(uint))
+                out.write(" j\n")
+            }
+            write_dash_pattern(out, style.dash, style.dash_phase)
+        }
+    }
+
+    fn paint_path(has_fill: bool, has_stroke: bool) {
+        if has_fill && has_stroke {
+            this.stream.write("B\n")
+        } else if has_fill {
+            this.stream.write("f\n")
+        } else if has_stroke {
+            this.stream.write("S\n")
+        }
+    }
+}

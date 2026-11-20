@@ -1,0 +1,439 @@
+use valk.compress
+
+/// Serializes `doc` into a complete, valid PDF 1.4 byte stream.
+fn serialize_document(doc: Document) String {
+    let page_count = doc.pages.length
+    let render_pages = Array[Page]{}
+
+    // Build an effective page list (if empty, produce a single blank page so PDF is valid)
+    if page_count == 0 {
+        let blank = Page.new(doc.page_size, 1)
+        render_header_footer(doc, blank, 1, 1)
+        render_pages.append(blank)
+    } else {
+        let idx: uint = 0
+        while idx < page_count {
+            let src = doc.pages[idx]
+            let clone = clone_page_for_render(src)
+            render_header_footer(doc, clone, idx + 1, page_count)
+            render_pages.append(clone)
+            idx++
+        }
+    }
+
+    let total_pages = render_pages.length
+
+    // Collect which fonts are used across all pages
+    let used_fonts: [bool x 14] = { false... }
+    each render_pages as p {
+        let f: uint = 0
+        while f < FONT_COUNT {
+            if p.used_fonts[f] : used_fonts[f] = true
+            f++
+        }
+    }
+
+    // Assign PDF object numbers:
+    // 1 = Catalog, 2 = Pages
+    let next_id: uint = 3
+
+    let info_id: uint = 0
+    if !doc.metadata.is_empty() {
+        info_id = next_id
+        next_id++
+    }
+
+    // Font object IDs
+    let font_ids: [uint x 14] = { 0... }
+    let fi: uint = 0
+    while fi < FONT_COUNT {
+        if used_fonts[fi] {
+            font_ids[fi] = next_id
+            next_id++
+        }
+        fi++
+    }
+
+    // Image XObject IDs (+ optional SMask ID for RGBA images)
+    let img_obj_ids = Array[uint]{}
+    let img_smask_ids = Array[uint]{}
+    each doc.images as img {
+        img_obj_ids.append(next_id)
+        next_id++
+        if isset(img.alpha) {
+            img_smask_ids.append(next_id)
+            next_id++
+        } else {
+            img_smask_ids.append(0)
+        }
+    }
+
+    // Per-page ExtGState object IDs, content stream IDs, and page object IDs
+    let page_gs_ids = Array[Array[uint]]{}
+    let page_content_ids = Array[uint]{}
+    let page_obj_ids = Array[uint]{}
+    each render_pages as p {
+        let gs_ids = Array[uint]{}
+        each p.ext_gstates as _ {
+            gs_ids.append(next_id)
+            next_id++
+        }
+        page_gs_ids.append(gs_ids)
+        page_content_ids.append(next_id)
+        next_id++
+        page_obj_ids.append(next_id)
+        next_id++
+    }
+
+    let total_objects = next_id - 1
+    // offsets[id] stores byte offset of object `id` (1..total_objects)
+    let offsets = Array[uint]{}
+    let oi: uint = 0
+    while oi <= total_objects {
+        offsets.append(0)
+        oi++
+    }
+
+    let out = ByteBuffer.new(4096)
+
+    // PDF 1.4 Header + binary marker comment
+    out.write("\%PDF-1.4\n\%")
+    out.write_byte(0xE2)
+    out.write_byte(0xE3)
+    out.write_byte(0xCF)
+    out.write_byte(0xD3)
+    out.write_byte('\n')
+
+    // Object 1: Catalog
+    offsets[1] = out.length
+    out.write("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Object 2: Pages tree
+    offsets[2] = out.length
+    out.write("2 0 obj\n<< /Type /Pages /Kids [")
+    let pi: uint = 0
+    while pi < total_pages {
+        if pi > 0 : out.write_byte(' ')
+        out.write_uint_ascii(page_obj_ids[pi])
+        out.write(" 0 R")
+        pi++
+    }
+    out.write("] /Count ")
+    out.write_uint_ascii(total_pages)
+    out.write(" >>\nendobj\n")
+
+    // Optional Info object
+    if info_id > 0 {
+        offsets[info_id] = out.length
+        out.write_uint_ascii(info_id)
+        out.write(" 0 obj\n<<")
+        if doc.metadata.title.length > 0 {
+            out.write(" /Title ")
+            write_pdf_text_string(out, doc.metadata.title)
+        }
+        if doc.metadata.author.length > 0 {
+            out.write(" /Author ")
+            write_pdf_text_string(out, doc.metadata.author)
+        }
+        if doc.metadata.subject.length > 0 {
+            out.write(" /Subject ")
+            write_pdf_text_string(out, doc.metadata.subject)
+        }
+        if doc.metadata.creator.length > 0 {
+            out.write(" /Creator ")
+            write_pdf_text_string(out, doc.metadata.creator)
+        }
+        if doc.metadata.keywords.length > 0 {
+            out.write(" /Keywords ")
+            write_pdf_text_string(out, doc.metadata.keywords)
+        }
+        out.write(" >>\nendobj\n")
+    }
+
+    // Standard Type1 Font objects
+    fi = 0
+    while fi < FONT_COUNT {
+        let oid = font_ids[fi]
+        if oid > 0 {
+            let font = font_from_index(fi)
+            offsets[oid] = out.length
+            out.write_uint_ascii(oid)
+            out.write(" 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /")
+            out.write(font_pdf_name(font))
+            if font_uses_win_ansi(font) {
+                out.write(" /Encoding /WinAnsiEncoding")
+            }
+            out.write(" >>\nendobj\n")
+        }
+        fi++
+    }
+
+    // Image XObjects (and SMask objects for RGBA images)
+    let ii: uint = 0
+    while ii < doc.images.length {
+        let img = doc.images[ii]
+        let oid = img_obj_ids[ii]
+        let smask_id = img_smask_ids[ii]
+
+        offsets[oid] = out.length
+        out.write_uint_ascii(oid)
+        out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+        out.write_uint_ascii(img.width)
+        out.write(" /Height ")
+        out.write_uint_ascii(img.height)
+        out.write(" /BitsPerComponent 8")
+
+        if img.kind == ImageKind.jpeg {
+            out.write(" /ColorSpace ")
+            if img.channels == 1 {
+                out.write("/DeviceGray")
+            } else if img.channels == 4 {
+                out.write("/DeviceCMYK")
+            } else {
+                out.write("/DeviceRGB")
+            }
+            out.write(" /Filter /DCTDecode /Length ")
+            out.write_uint_ascii(img.data.length)
+            out.write(" >>\nstream\n")
+            out.write(img.data)
+            out.write("\nendstream\nendobj\n")
+        } else {
+            out.write(" /ColorSpace ")
+            if img.channels == 1 {
+                out.write("/DeviceGray")
+            } else {
+                out.write("/DeviceRGB")
+            }
+            if smask_id > 0 {
+                out.write(" /SMask ")
+                out.write_uint_ascii(smask_id)
+                out.write(" 0 R")
+            }
+            let payload = doc.compress ? compress.compress(img.data, compress.Format.zlib) : img.data
+            if doc.compress {
+                out.write(" /Filter /FlateDecode")
+            }
+            out.write(" /Length ")
+            out.write_uint_ascii(payload.length)
+            out.write(" >>\nstream\n")
+            out.write(payload)
+            out.write("\nendstream\nendobj\n")
+
+            let alpha_data = img.alpha
+            if smask_id > 0 && isset(alpha_data) {
+                offsets[smask_id] = out.length
+                out.write_uint_ascii(smask_id)
+                out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+                out.write_uint_ascii(img.width)
+                out.write(" /Height ")
+                out.write_uint_ascii(img.height)
+                out.write(" /ColorSpace /DeviceGray /BitsPerComponent 8")
+                let alpha_payload = doc.compress ? compress.compress(alpha_data, compress.Format.zlib) : alpha_data
+                if doc.compress {
+                    out.write(" /Filter /FlateDecode")
+                }
+                out.write(" /Length ")
+                out.write_uint_ascii(alpha_payload.length)
+                out.write(" >>\nstream\n")
+                out.write(alpha_payload)
+                out.write("\nendstream\nendobj\n")
+            }
+        }
+        ii++
+    }
+
+    // Per-page ExtGState objects, content streams, and Page objects
+    pi = 0
+    while pi < total_pages {
+        let p = render_pages[pi]
+        let gs_ids = page_gs_ids[pi]
+
+        let gi: uint = 0
+        while gi < p.ext_gstates.length {
+            let gs = p.ext_gstates[gi]
+            let gid = gs_ids[gi]
+            offsets[gid] = out.length
+            out.write_uint_ascii(gid)
+            out.write(" 0 obj\n<< /Type /ExtGState /ca ")
+            write_pdf_num(out, gs.fill_opacity)
+            out.write(" /CA ")
+            write_pdf_num(out, gs.stroke_opacity)
+            out.write(" >>\nendobj\n")
+            gi++
+        }
+
+        // Content stream object
+        let cid = page_content_ids[pi]
+        let raw_stream = p.stream.to_string()
+        let stream_bytes = doc.compress ? compress.compress(raw_stream, compress.Format.zlib) : raw_stream
+
+        offsets[cid] = out.length
+        out.write_uint_ascii(cid)
+        out.write(" 0 obj\n<< ")
+        if doc.compress {
+            out.write("/Filter /FlateDecode ")
+        }
+        out.write("/Length ")
+        out.write_uint_ascii(stream_bytes.length)
+        out.write(" >>\nstream\n")
+        out.write(stream_bytes)
+        out.write("\nendstream\nendobj\n")
+
+        // Page object
+        let pid = page_obj_ids[pi]
+        offsets[pid] = out.length
+        out.write_uint_ascii(pid)
+        out.write(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        write_pdf_num(out, p.width)
+        out.write_byte(' ')
+        write_pdf_num(out, p.height)
+        out.write("] /Resources <<")
+
+        // Page font resources
+        let any_fonts = false
+        fi = 0
+        while fi < FONT_COUNT {
+            if p.used_fonts[fi] {
+                any_fonts = true
+                break
+            }
+            fi++
+        }
+        if any_fonts {
+            out.write(" /Font <<")
+            fi = 0
+            while fi < FONT_COUNT {
+                if p.used_fonts[fi] {
+                    out.write(" /")
+                    out.write(font_resource_name(font_from_index(fi)))
+                    out.write_byte(' ')
+                    out.write_uint_ascii(font_ids[fi])
+                    out.write(" 0 R")
+                }
+                fi++
+            }
+            out.write(" >>")
+        }
+
+        // Page image XObject resources
+        if p.used_images.length > 0 {
+            out.write(" /XObject <<")
+            each p.used_images as img_id {
+                if img_id >= 1 && img_id <= img_obj_ids.length {
+                    out.write(" /Im")
+                    out.write_uint_ascii(img_id)
+                    out.write_byte(' ')
+                    out.write_uint_ascii(img_obj_ids[img_id - 1])
+                    out.write(" 0 R")
+                }
+            }
+            out.write(" >>")
+        }
+
+        // Page ExtGState resources
+        if p.ext_gstates.length > 0 {
+            out.write(" /ExtGState <<")
+            gi = 0
+            while gi < p.ext_gstates.length {
+                out.write(" /GS")
+                out.write_uint_ascii(p.ext_gstates[gi].id)
+                out.write_byte(' ')
+                out.write_uint_ascii(gs_ids[gi])
+                out.write(" 0 R")
+                gi++
+            }
+            out.write(" >>")
+        }
+
+        out.write(" >> /Contents ")
+        out.write_uint_ascii(cid)
+        out.write(" 0 R >>\nendobj\n")
+
+        pi++
+    }
+
+    // Cross-reference table (xref)
+    let xref_offset = out.length
+    out.write("xref\n0 ")
+    out.write_uint_ascii(total_objects + 1)
+    out.write("\n0000000000 65535 f \n")
+    let id: uint = 1
+    while id <= total_objects {
+        write_xref_entry(out, offsets[id])
+        id++
+    }
+
+    // Trailer
+    out.write("trailer\n<< /Size ")
+    out.write_uint_ascii(total_objects + 1)
+    out.write(" /Root 1 0 R")
+    if info_id > 0 {
+        out.write(" /Info ")
+        out.write_uint_ascii(info_id)
+        out.write(" 0 R")
+    }
+    out.write(" >>\nstartxref\n")
+    out.write_uint_ascii(xref_offset)
+    out.write("\n\%\%EOF\n")
+
+    return out.into_string()
+}
+
+fn write_xref_entry(out: ByteBuffer, offset: uint) {
+    let digits = ByteBuffer.new(16)
+    digits.write_uint_ascii(offset)
+    let s = digits.to_string()
+    let pad: uint = s.length < 10 ? 10 - s.length : 0
+    let i: uint = 0
+    while i < pad {
+        out.write_byte('0')
+        i++
+    }
+    out.write(s)
+    out.write(" 00000 n \n")
+}
+
+fn clone_page_for_render(src: Page) Page {
+    let dst = Page.new(PageSize { width: src.width, height: src.height }, src.number)
+    dst.stream.write(src.stream)
+    let f: uint = 0
+    while f < FONT_COUNT {
+        dst.used_fonts[f] = src.used_fonts[f]
+        f++
+    }
+    each src.used_images as id {
+        dst.used_images.append(id)
+    }
+    each src.ext_gstates as gs {
+        dst.ext_gstates.append(gs)
+    }
+    return dst
+}
+
+fn render_header_footer(doc: Document, page: Page, page_num: uint, total_pages: uint) {
+    let cw = page.width - doc.margins.left - doc.margins.right
+    if cw < 0.0 : cw = 0.0
+
+    let hcb = doc.header
+    if isset(hcb) {
+        hcb(page, page_num, total_pages)
+    } else if doc.header_text.length > 0 {
+        let text = expand_page_placeholders(doc.header_text, page_num, total_pages)
+        page.text_aligned(doc.margins.left, doc.margins.top, cw, text, doc.header_footer_style)
+    }
+
+    let fcb = doc.footer
+    if isset(fcb) {
+        fcb(page, page_num, total_pages)
+    } else if doc.footer_text.length > 0 {
+        let text = expand_page_placeholders(doc.footer_text, page_num, total_pages)
+        let y = page.height - doc.margins.bottom - doc.header_footer_style.size
+        page.text_aligned(doc.margins.left, y, cw, text, doc.header_footer_style)
+    }
+}
+
+fn expand_page_placeholders(template: String, page_num: uint, total_pages: uint) String {
+    let p_str = "" + page_num
+    let t_str = "" + total_pages
+    return template.replace("{page}", p_str).replace("{pages}", t_str)
+}

@@ -1,0 +1,375 @@
+/// The 14 standard PDF Type1 fonts built into every PDF viewer.
++ enum Font : uint {
+    helvetica (0)
+    helvetica_bold (1)
+    helvetica_oblique (2)
+    helvetica_bold_oblique (3)
+    times_roman (4)
+    times_bold (5)
+    times_italic (6)
+    times_bold_italic (7)
+    courier (8)
+    courier_bold (9)
+    courier_oblique (10)
+    courier_bold_oblique (11)
+    symbol (12)
+    zapf_dingbats (13)
+}
+
+value FONT_COUNT (14)
+
+fn font_from_index(idx: uint) Font {
+    match idx {
+        0 => return Font.helvetica
+        1 => return Font.helvetica_bold
+        2 => return Font.helvetica_oblique
+        3 => return Font.helvetica_bold_oblique
+        4 => return Font.times_roman
+        5 => return Font.times_bold
+        6 => return Font.times_italic
+        7 => return Font.times_bold_italic
+        8 => return Font.courier
+        9 => return Font.courier_bold
+        10 => return Font.courier_oblique
+        11 => return Font.courier_bold_oblique
+        12 => return Font.symbol
+        13 => return Font.zapf_dingbats
+        default => return Font.helvetica
+    }
+}
+
+/// Returns the PostScript `/BaseFont` name of `font`.
++ fn font_pdf_name(font: Font) String {
+    match font {
+        Font.helvetica => return "Helvetica"
+        Font.helvetica_bold => return "Helvetica-Bold"
+        Font.helvetica_oblique => return "Helvetica-Oblique"
+        Font.helvetica_bold_oblique => return "Helvetica-BoldOblique"
+        Font.times_roman => return "Times-Roman"
+        Font.times_bold => return "Times-Bold"
+        Font.times_italic => return "Times-Italic"
+        Font.times_bold_italic => return "Times-BoldItalic"
+        Font.courier => return "Courier"
+        Font.courier_bold => return "Courier-Bold"
+        Font.courier_oblique => return "Courier-Oblique"
+        Font.courier_bold_oblique => return "Courier-BoldOblique"
+        Font.symbol => return "Symbol"
+        Font.zapf_dingbats => return "ZapfDingbats"
+    }
+}
+
+fn font_resource_name(font: Font) String {
+    let idx = font.to(uint) + 1
+    return "F" + idx
+}
+
+fn font_uses_win_ansi(font: Font) bool {
+    return font != Font.symbol && font != Font.zapf_dingbats
+}
+
+/// Encodes a UTF-8 string into WinAnsiEncoding (Windows-1252) bytes for PDF Type1 fonts.
+///
+/// Supports ASCII, Latin-1 Supplement (`U+00A0`..`U+00FF`), and common typographic symbols
+/// (`€`, `—`, `–`, `“`, `”`, `‘`, `’`, `•`, `…`, `™`, `Š`, `Œ`, `Ž`, `Ÿ`, etc.). Unmapped
+/// codepoints are replaced with `?`.
++ fn encode_win_ansi(text: String) String {
+    let out = ByteBuffer.new(text.length)
+    let len = text.length
+    let i: uint = 0
+    while i < len {
+        let b0 = text[i]
+        if b0 < 0x80 {
+            out.write_byte(b0)
+            i++
+            continue
+        }
+        let cp: u32 = 0
+        let advance: uint = 1
+        if (b0 & 0xE0) == 0xC0 && i + 1 < len {
+            let b1 = text[i + 1]
+            cp = ((b0 & 0x1F).to(u32) << 6) | (b1 & 0x3F).to(u32)
+            advance = 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
+            let b1 = text[i + 1]
+            let b2 = text[i + 2]
+            cp = ((b0 & 0x0F).to(u32) << 12) | ((b1 & 0x3F).to(u32) << 6) | (b2 & 0x3F).to(u32)
+            advance = 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < len {
+            let b1 = text[i + 1]
+            let b2 = text[i + 2]
+            let b3 = text[i + 3]
+            cp = ((b0 & 0x07).to(u32) << 18) | ((b1 & 0x3F).to(u32) << 12) | ((b2 & 0x3F).to(u32) << 6) | (b3 & 0x3F).to(u32)
+            advance = 4
+        } else {
+            out.write_byte('?')
+            i++
+            continue
+        }
+        out.write_byte(codepoint_to_win_ansi(cp))
+        i += advance
+    }
+    return out.to_string()
+}
+
+fn codepoint_to_win_ansi(cp: u32) u8 {
+    if cp < 0x80 : return cp.to(u8)
+    if cp >= 0xA0 && cp <= 0xFF : return cp.to(u8)
+    match cp {
+        0x20AC => return 0x80 // €
+        0x201A => return 0x82 // ‚
+        0x0192 => return 0x83 // ƒ
+        0x201E => return 0x84 // „
+        0x2026 => return 0x85 // …
+        0x2020 => return 0x86 // †
+        0x2021 => return 0x87 // ‡
+        0x02C6 => return 0x88 // ˆ
+        0x2030 => return 0x89 // ‰
+        0x0160 => return 0x8A // Š
+        0x2039 => return 0x8B // ‹
+        0x0152 => return 0x8C // Œ
+        0x017D => return 0x8E // Ž
+        0x2018 => return 0x91 // ‘
+        0x2019 => return 0x92 // ’
+        0x201C => return 0x93 // “
+        0x201D => return 0x94 // ”
+        0x2022 => return 0x95 // •
+        0x2013 => return 0x96 // –
+        0x2014 => return 0x97 // —
+        0x02DC => return 0x98 // ˜
+        0x2122 => return 0x99 // ™
+        0x0161 => return 0x9A // š
+        0x203A => return 0x9B // ›
+        0x0153 => return 0x9C // œ
+        0x017E => return 0x9E // ž
+        0x0178 => return 0x9F // Ÿ
+        default => return '?'
+    }
+}
+
+/// Writes `bytes` as an escaped PDF literal string `(...)`.
+///
+/// Escapes `\`, `(`, `)`, control characters, and non-ASCII bytes using PDF octal escapes
+/// so the output remains 7-bit clean and safe in any PDF stream.
+fn write_pdf_literal_string(out: ByteBuffer, bytes: local &[u8]) {
+    out.write_byte('(')
+    let i: uint = 0
+    while i < bytes.length {
+        let b = bytes[i]
+        if b == '(' || b == ')' || b == '\\' {
+            out.write_byte('\\')
+            out.write_byte(b)
+        } else if b == '\n' {
+            out.write("\\n")
+        } else if b == '\r' {
+            out.write("\\r")
+        } else if b == '\t' {
+            out.write("\\t")
+        } else if b < 0x20 || b >= 0x7F {
+            out.write_byte('\\')
+            out.write_byte('0' + ((b >> 6) & 7))
+            out.write_byte('0' + ((b >> 3) & 7))
+            out.write_byte('0' + (b & 7))
+        } else {
+            out.write_byte(b)
+        }
+        i++
+    }
+    out.write_byte(')')
+}
+
+/// Writes a UTF-8 string for PDF document metadata (`/Info` entries).
+///
+/// Plain ASCII strings are written as PDF literal strings; strings containing non-ASCII
+/// codepoints are written as UTF-16BE hex strings with a BOM (`<FEFF...>`) per PDF 1.4.
+fn write_pdf_text_string(out: ByteBuffer, text: String) {
+    let ascii = true
+    let i: uint = 0
+    while i < text.length {
+        if text[i] >= 0x80 {
+            ascii = false
+            break
+        }
+        i++
+    }
+    if ascii {
+        write_pdf_literal_string(out, text)
+        return
+    }
+    out.write("<FEFF")
+    i = 0
+    let len = text.length
+    while i < len {
+        let b0 = text[i]
+        let cp: u32 = 0
+        if b0 < 0x80 {
+            cp = b0.to(u32)
+            i++
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < len {
+            cp = ((b0 & 0x1F).to(u32) << 6) | (text[i + 1] & 0x3F).to(u32)
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
+            cp = ((b0 & 0x0F).to(u32) << 12) | ((text[i + 1] & 0x3F).to(u32) << 6) | (text[i + 2] & 0x3F).to(u32)
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < len {
+            cp = ((b0 & 0x07).to(u32) << 18) | ((text[i + 1] & 0x3F).to(u32) << 12) | ((text[i + 2] & 0x3F).to(u32) << 6) | (text[i + 3] & 0x3F).to(u32)
+            i += 4
+        } else {
+            cp = 0xFFFD
+            i++
+        }
+        if cp <= 0xFFFF {
+            write_hex_u16(out, cp.to(u16))
+        } else {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to(u16)
+            let lo = (0xDC00 + (v & 0x3FF)).to(u16)
+            write_hex_u16(out, hi)
+            write_hex_u16(out, lo)
+        }
+    }
+    out.write_byte('>')
+}
+
+fn write_hex_u16(out: ByteBuffer, v: u16) {
+    let hex = "0123456789ABCDEF"
+    out.write_byte(hex[((v >> 12) & 0xF).to(uint)])
+    out.write_byte(hex[((v >> 8) & 0xF).to(uint)])
+    out.write_byte(hex[((v >> 4) & 0xF).to(uint)])
+    out.write_byte(hex[(v & 0xF).to(uint)])
+}
+
+/// Measures the rendered width of `text` in points when drawn with `font` at `size` points.
++ fn measure_text(text: String, font: Font, size: float) float {
+    if text.length == 0 || size <= 0.0 : return 0.0
+    let encoded = font_uses_win_ansi(font) ? encode_win_ansi(text) : text
+    let total: uint = 0
+    let i: uint = 0
+    while i < encoded.length {
+        total += glyph_width_1000(font, encoded[i]).to(uint)
+        i++
+    }
+    return total.to(float) * size / 1000.0
+}
+
+fn glyph_width_1000(font: Font, code: u8) u16 {
+    if font == Font.courier || font == Font.courier_bold || font == Font.courier_oblique || font == Font.courier_bold_oblique {
+        return 600
+    }
+    if font == Font.symbol || font == Font.zapf_dingbats {
+        return 600
+    }
+    if code < 32 : return 0
+    let idx = (code - 32).to(uint)
+    match font {
+        Font.helvetica, Font.helvetica_oblique => return HELVETICA_WIDTHS[idx]
+        Font.helvetica_bold, Font.helvetica_bold_oblique => return HELVETICA_BOLD_WIDTHS[idx]
+        Font.times_roman => return TIMES_ROMAN_WIDTHS[idx]
+        Font.times_bold => return TIMES_BOLD_WIDTHS[idx]
+        Font.times_italic => return TIMES_ITALIC_WIDTHS[idx]
+        Font.times_bold_italic => return TIMES_BOLD_ITALIC_WIDTHS[idx]
+        default => return 600
+    }
+}
+
+// Adobe AFM glyph widths (1/1000 em) for WinAnsi codes 32..255
+global HELVETICA_WIDTHS: [u16 x 224] ({
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 350,
+    556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+    350, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667,
+    278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+    400, 549, 333, 333, 333, 576, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+    667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+    556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 549, 611, 556, 556, 556, 556, 500, 556, 500
+})
+
+global HELVETICA_BOLD_WIDTHS: [u16 x 224] ({
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 350,
+    556, 350, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+    350, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 350, 500, 667,
+    278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+    400, 549, 333, 333, 333, 576, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+    722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+    556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+    611, 611, 611, 611, 611, 611, 611, 549, 611, 611, 611, 611, 611, 556, 611, 556
+})
+
+global TIMES_ROMAN_WIDTHS: [u16 x 224] ({
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+    921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+    333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+    500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541, 350,
+    500, 350, 333, 500, 444, 1000, 500, 500, 333, 1000, 556, 333, 889, 350, 611, 350,
+    350, 333, 333, 444, 444, 350, 500, 1000, 333, 980, 389, 333, 722, 350, 444, 722,
+    250, 333, 500, 500, 500, 500, 200, 500, 333, 760, 276, 500, 564, 333, 760, 333,
+    400, 564, 300, 300, 333, 500, 453, 250, 333, 300, 310, 500, 750, 750, 750, 444,
+    722, 722, 722, 722, 722, 722, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+    722, 722, 722, 722, 722, 722, 722, 564, 722, 722, 722, 722, 722, 722, 556, 500,
+    444, 444, 444, 444, 444, 444, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 500, 500, 500, 500, 500, 500, 564, 500, 500, 500, 500, 500, 500, 500, 500
+})
+
+global TIMES_BOLD_WIDTHS: [u16 x 224] ({
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+    930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+    611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500,
+    333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
+    556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520, 350,
+    500, 350, 333, 500, 500, 1000, 500, 500, 333, 1000, 556, 333, 1000, 350, 667, 350,
+    350, 333, 333, 500, 500, 350, 500, 1000, 333, 1000, 389, 333, 722, 350, 444, 722,
+    250, 333, 500, 500, 500, 500, 220, 500, 333, 747, 300, 500, 570, 333, 747, 333,
+    400, 570, 300, 300, 333, 556, 540, 250, 333, 300, 330, 500, 750, 750, 750, 500,
+    722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 389, 389, 389, 389,
+    722, 722, 778, 778, 778, 778, 778, 570, 778, 722, 722, 722, 722, 722, 611, 556,
+    500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 500, 556, 500
+})
+
+global TIMES_ITALIC_WIDTHS: [u16 x 224] ({
+    250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500,
+    920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722,
+    611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500,
+    333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500,
+    500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541, 350,
+    500, 350, 333, 500, 556, 889, 500, 500, 333, 1000, 500, 333, 944, 350, 556, 350,
+    350, 333, 333, 556, 556, 350, 500, 889, 333, 980, 389, 333, 667, 350, 389, 556,
+    250, 389, 500, 500, 500, 500, 275, 500, 333, 760, 276, 500, 675, 333, 760, 333,
+    400, 675, 300, 300, 333, 500, 523, 250, 333, 300, 310, 500, 750, 750, 750, 500,
+    611, 611, 611, 611, 611, 611, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+    722, 667, 722, 722, 722, 722, 722, 675, 722, 722, 722, 722, 722, 556, 611, 500,
+    500, 500, 500, 500, 500, 500, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 500, 500, 500, 500, 500, 500, 675, 500, 500, 500, 500, 500, 444, 500, 444
+})
+
+global TIMES_BOLD_ITALIC_WIDTHS: [u16 x 224] ({
+    250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+    832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722,
+    611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500,
+    333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500,
+    500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570, 350,
+    500, 350, 333, 500, 500, 1000, 500, 500, 333, 1000, 556, 333, 944, 350, 611, 350,
+    350, 333, 333, 500, 500, 350, 500, 1000, 333, 1000, 389, 333, 722, 350, 389, 611,
+    250, 389, 500, 500, 500, 500, 220, 500, 333, 747, 266, 500, 606, 333, 747, 333,
+    400, 570, 300, 300, 333, 576, 500, 250, 333, 300, 300, 500, 750, 750, 750, 500,
+    667, 667, 667, 667, 667, 667, 944, 667, 667, 667, 667, 667, 389, 389, 389, 389,
+    722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500,
+    500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444
+})

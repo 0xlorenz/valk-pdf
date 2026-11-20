@@ -1,0 +1,77 @@
+use pdf
+
+test "Color constructors produce expected RGB values" {
+    let c = pdf.Color.hex(0x336699)
+    assert(c.r > 0.19 && c.r < 0.21)
+    assert(c.g > 0.39 && c.g < 0.41)
+    assert(c.b > 0.59 && c.b < 0.61)
+
+    let g = pdf.Color.gray(0.5)
+    assert(g.r == 0.5 && g.g == 0.5 && g.b == 0.5)
+
+    assert(pdf.Color.black().r == 0.0)
+    assert(pdf.Color.white().b == 1.0)
+    assert(pdf.Color.red().r > 0.8)
+    assert(pdf.Color.green().g > 0.6)
+    assert(pdf.Color.blue().b > 0.8)
+}
+
+test "Vector drawing primitives, dash patterns, and ExtGState opacity" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page(pdf.PageSize.custom(400.0, 500.0))
+
+    // Solid and dashed lines
+    page.line(10.0, 20.0, 200.0, 20.0, pdf.Color.black(), 1.5)
+    page.line(10.0, 40.0, 200.0, 40.0, pdf.Color.blue(), 2.0, Array[float]{ 4.0, 2.0 })
+
+    // Filled, stroked, and rounded rectangles
+    page.filled_rect(10.0, 60.0, 100.0, 50.0, pdf.Color.light_gray())
+    page.stroked_rect(10.0, 60.0, 100.0, 50.0, pdf.Color.dark_gray(), 1.0)
+    page.rounded_rect(130.0, 60.0, 100.0, 50.0, 8.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xDBEAFE)
+        stroke_color: pdf.Color.blue()
+        line_width: 1.0
+        fill_opacity: 0.5
+        stroke_opacity: 0.8
+    })
+
+    // Circle with same opacity reuses /GS1
+    page.circle(280.0, 85.0, 25.0, pdf.DrawStyle {
+        fill_color: pdf.Color.green()
+        fill_opacity: 0.5
+        stroke_color: pdf.Color.black()
+        stroke_opacity: 0.8
+    })
+
+    // Custom vector path (triangle)
+    let tri = pdf.Path.new()
+        .move_to(50.0, 200.0)
+        .line_to(100.0, 280.0)
+        .line_to(10.0, 280.0)
+        .close()
+    page.path(tri, pdf.DrawStyle {
+        fill_color: pdf.Color.red()
+        stroke_color: pdf.Color.black()
+        line_width: 1.2
+        line_cap: 1
+        line_join: 1
+    })
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    // Verify top-down -> bottom-up conversion: y=20 on 500pt page -> pdf_y = 480
+    assert(bytes.contains("10 480 m\n200 480 l\nS\n"))
+    // Dash pattern
+    assert(bytes.contains("[4 2] 0 d\n"))
+    // Filled & stroked path operator (B) and curves (c) for rounded_rect / circle
+    assert(bytes.contains(" c\n"))
+    assert(bytes.contains("h\nB\n"))
+    // Line cap & join
+    assert(bytes.contains("1 J\n"))
+    assert(bytes.contains("1 j\n"))
+    // ExtGState transparency registered and deduplicated (/GS1 only, no /GS2)
+    assert(bytes.contains("/Type /ExtGState /ca 0.5 /CA 0.8"))
+    assert(bytes.contains("/GS1 gs\n"))
+    assert(!bytes.contains("/GS2"))
+}

@@ -1,0 +1,182 @@
+use valk.fs
+use valk.io
+
+/// Document information metadata written into the PDF `/Info` dictionary.
++ struct Metadata {
+    + title: String ("")
+    + author: String ("")
+    + subject: String ("")
+    + creator: String ("valk-pdf")
+    + keywords: String ("")
+
+    fn is_empty() bool {
+        return this.title.length == 0
+            && this.author.length == 0
+            && this.subject.length == 0
+            && this.creator.length == 0
+            && this.keywords.length == 0
+    }
+}
+
+/// Configuration options for creating a `Document`.
++ struct DocumentOptions {
+    /// Default page dimensions for pages added without an explicit size.
+    + page_size: PageSize (PageSize.a4())
+    /// Page margins used by flow layout helpers (`heading`, `paragraph`, `table`, etc.).
+    + margins: Margins (Margins{})
+    /// Enables FlateDecode (zlib) compression on content streams.
+    + compress: bool (true)
+    /// Metadata written into the PDF `/Info` dictionary.
+    + metadata: Metadata (Metadata{})
+    /// Reserved vertical space in points at the top of the content area for page headers.
+    + header_height: float (0.0)
+    /// Reserved vertical space in points at the bottom of the content area for page footers.
+    + footer_height: float (0.0)
+    /// Optional simple header text rendered on every page (supports `{page}` and `{pages}`).
+    + header_text: String ("")
+    /// Optional simple footer text rendered on every page (supports `{page}` and `{pages}`).
+    + footer_text: String ("")
+    /// Style for `header_text` and `footer_text`.
+    + header_footer_style: TextStyle (TextStyle {
+        font: Font.helvetica
+        size: 8.5
+        color: Color.hex(0x64748B)
+        align: TextAlign.right
+    })
+    /// Custom header render callback invoked per page during serialization: `(page, page_num, total_pages)`.
+    + header: ?fn(Page, uint, uint)() (null)
+    /// Custom footer render callback invoked per page during serialization: `(page, page_num, total_pages)`.
+    + footer: ?fn(Page, uint, uint)() (null)
+}
+
+/// A PDF 1.4 document supporting both direct page drawing and flowing multi-page layout.
++ class Document {
+    /// Default page size for new pages.
+    + page_size: PageSize
+    /// Page margins used by flow helpers.
+    + margins: Margins
+    /// Controls FlateDecode (zlib) stream compression.
+    + compress: bool
+    /// PDF `/Info` metadata fields.
+    + metadata: Metadata
+    /// Reserved header height in points.
+    + header_height: float
+    /// Reserved footer height in points.
+    + footer_height: float
+    /// Optional simple header text (supports `{page}` and `{pages}`).
+    + header_text: String
+    /// Optional simple footer text (supports `{page}` and `{pages}`).
+    + footer_text: String
+    /// Style for `header_text` and `footer_text`.
+    + header_footer_style: TextStyle
+    /// Optional custom header callback `(page, page_num, total_pages)`.
+    + header: ?fn(Page, uint, uint)()
+    /// Optional custom footer callback `(page, page_num, total_pages)`.
+    + footer: ?fn(Page, uint, uint)()
+
+    /// All pages currently in the document.
+    ~ pages: Array[Page] (.{})
+    /// Current vertical flow cursor (top-down from the top of the current page).
+    + cursor_y: float (0.0)
+
+    images: Array[ImageEntry] (.{})
+
+    /// Creates a new empty PDF document.
+    + static fn new(options: DocumentOptions (DocumentOptions{})) Document {
+        return Document {
+            page_size: options.page_size
+            margins: options.margins
+            compress: options.compress
+            metadata: options.metadata
+            header_height: options.header_height
+            footer_height: options.footer_height
+            header_text: options.header_text
+            footer_text: options.footer_text
+            header_footer_style: options.header_footer_style
+            header: options.header
+            footer: options.footer
+            cursor_y: options.margins.top + options.header_height
+        }
+    }
+
+    /// Appends a new page using `size` (or the document's default `page_size`) and resets `cursor_y`.
+    + fn add_page(size: ?PageSize (null)) Page {
+        let s = size ?? this.page_size
+        let page = Page.new(s, this.pages.length + 1)
+        this.pages.append(page)
+        this.cursor_y = this.content_top()
+        return page
+    }
+
+    /// Returns the active (last) page, creating the first page automatically if none exist yet.
+    + fn current_page() Page {
+        if this.pages.length == 0 {
+            return this.add_page()
+        }
+        return this.pages[this.pages.length - 1]
+    }
+
+    /// Left x coordinate of the flow content area.
+    + fn content_left() float {
+        return this.margins.left
+    }
+
+    /// Usable content width of the current page between left and right margins.
+    + fn content_width() float {
+        let w = this.pages.length > 0 ? this.pages[this.pages.length - 1].width : this.page_size.width
+        let cw = w - this.margins.left - this.margins.right
+        return cw > 0.0 ? cw : 0.0
+    }
+
+    /// Top y coordinate of the flow content area (below top margin and header).
+    + fn content_top() float {
+        return this.margins.top + this.header_height
+    }
+
+    /// Bottom y coordinate of the flow content area (above bottom margin and footer).
+    + fn content_bottom() float {
+        let h = this.pages.length > 0 ? this.pages[this.pages.length - 1].height : this.page_size.height
+        return h - this.margins.bottom - this.footer_height
+    }
+
+    /// Embeds a JPEG image directly via `DCTDecode` without re-encoding.
+    + fn embed_jpeg(data: local &[u8]) ImageRef !Error {
+        let info = parse_jpeg_info(data) !>
+        let id = this.images.length + 1
+        this.images.append(ImageEntry {
+            id: id
+            kind: ImageKind.jpeg
+            width: info.width
+            height: info.height
+            channels: info.channels
+            data: copy_slice_to_string(data)
+            alpha: null
+        })
+        return ImageRef.new(id, info.width, info.height, info.channels)
+    }
+
+    /// Embeds raw 8-bit pixel bytes (`channels` = `1` Grayscale, `3` RGB, or `4` RGBA with `/SMask`).
+    + fn embed_pixels(width: uint, height: uint, channels: u8, pixels: local &[u8]) ImageRef !Error {
+        let id = this.images.length + 1
+        let entry = build_raw_image_entry(id, width, height, channels, pixels) !>
+        this.images.append(entry)
+        return ImageRef.new(id, width, height, channels)
+    }
+
+    /// Serializes the entire document into a PDF 1.4 byte string.
+    + fn to_bytes() String {
+        return serialize_document(this)
+    }
+
+    /// Serializes and writes the PDF to `path`.
+    + fn write_file(path: String) !Error {
+        let bytes = this.to_bytes()
+        fs.write(path, bytes) ! throw .io { message: "Failed to write PDF file: " + path }
+    }
+
+    /// Serializes and writes the PDF into `writer`.
+    + fn write_into(writer: io.Writer) !Error {
+        let bytes = this.to_bytes()
+        io.write_all(writer, bytes) ! throw .io { message: "Failed to write PDF to io.Writer" }
+    }
+}

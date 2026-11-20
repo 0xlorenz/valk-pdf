@@ -1,0 +1,186 @@
+use pdf
+use valk.compress
+use valk.fs
+
+// Parses and validates PDF 1.4 header, startxref, xref byte offsets, trailer, and %%EOF.
+fn verify_pdf_structure(data: String) uint {
+    assert(data.starts_with("\%PDF-1.4\n"))
+    assert(data.ends_with("\n\%\%EOF\n"))
+
+    let sxref_marker = "\nstartxref\n"
+    let sxref_idx = data.index_of(sxref_marker) !!
+    let num_start = sxref_idx + sxref_marker.length
+    let eof_idx = data.index_of("\n\%\%EOF\n", num_start) !!
+    let xref_offset = parse_uint_dec(data.range(num_start, eof_idx - num_start))
+
+    // xref table must start right at xref_offset
+    assert(data.range(xref_offset, 5) == "xref\n")
+    let line_end = data.index_of("\n", xref_offset + 5) !!
+    let header_line = data.range(xref_offset + 5, line_end - (xref_offset + 5))
+    assert(header_line.starts_with("0 "))
+    let size = parse_uint_dec(header_line.range(2, header_line.length - 2))
+    assert(size >= 3)
+
+    // Verify entry 0 (free head) is exact 20 bytes
+    let entry_pos = line_end + 1
+    assert(data.range(entry_pos, 20) == "0000000000 65535 f \n")
+    entry_pos += 20
+
+    // Verify every object 1..(size - 1) has exact 20-byte xref entry pointing to `<id> 0 obj\n`
+    let id: uint = 1
+    while id < size {
+        let entry = data.range(entry_pos, 20)
+        assert(entry.length == 20)
+        assert(entry.ends_with(" 00000 n \n"))
+        let obj_offset = parse_uint_dec(entry.range(0, 10))
+        let expected_hdr = "" + id + " 0 obj\n"
+        assert(data.range(obj_offset, expected_hdr.length) == expected_hdr)
+        entry_pos += 20
+        id++
+    }
+
+    // Verify trailer immediately follows xref entries
+    assert(data.range(entry_pos, 8) == "trailer\n")
+    let trailer = data.range(entry_pos, sxref_idx - entry_pos)
+    assert(trailer.contains("/Size " + size))
+    assert(trailer.contains("/Root 1 0 R"))
+
+    return size
+}
+
+fn parse_uint_dec(s: String) uint {
+    let val: uint = 0
+    let i: uint = 0
+    while i < s.length {
+        let c = s[i]
+        assert(c >= '0' && c <= '9')
+        val = val * 10 + (c - '0').to(uint)
+        i++
+    }
+    return val
+}
+
+test "Minimal and empty document produce valid PDF 1.4 with exact xref offsets" {
+    let empty = pdf.Document.new()
+    let empty_bytes = empty.to_bytes()
+    let empty_size = verify_pdf_structure(empty_bytes)
+    assert(empty_size >= 5)
+
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        compress: false
+        metadata: pdf.Metadata {
+            title: "Test Document"
+            author: "Valk"
+            subject: "Unit Tests"
+            keywords: "pdf, valk"
+        }
+    })
+    let page = doc.add_page()
+    page.text(50.0, 50.0, "Hello PDF!")
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("/Info "))
+    assert(bytes.contains("/Title (Test Document)"))
+    assert(bytes.contains("/Author (Valk)"))
+    assert(bytes.contains("/Subject (Unit Tests)"))
+    assert(bytes.contains("/Keywords (pdf, valk)"))
+    assert(bytes.contains("(Hello PDF!) Tj"))
+
+    // Calling to_bytes() twice is idempotent
+    assert(doc.to_bytes() == bytes)
+}
+
+test "Unicode metadata uses UTF-16BE BOM hex string" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        metadata: pdf.Metadata {
+            title: "Café €100"
+            author: "René"
+            creator: ""
+        }
+    })
+    doc.add_page()
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    // Café €100 -> FEFF 0043 0061 0066 00E9 0020 20AC 0031 0030 0030
+    assert(bytes.contains("/Title <FEFF00430061006600E9002020AC003100300030>"))
+    assert(bytes.contains("/Author <FEFF00520065006E00E9>"))
+}
+
+test "Page sizes and orientation helpers" {
+    let a4 = pdf.PageSize.a4()
+    assert(a4.width == 595.28 && a4.height == 841.89)
+    let a4_land = a4.landscape()
+    assert(a4_land.width == 841.89 && a4_land.height == 595.28)
+    assert(a4_land.portrait().width == 595.28)
+
+    let letter = pdf.PageSize.letter()
+    assert(letter.width == 612.0 && letter.height == 792.0)
+
+    let legal = pdf.PageSize.legal()
+    assert(legal.width == 612.0 && legal.height == 1008.0)
+
+    let custom = pdf.PageSize.custom(300.0, 200.0)
+    assert(custom.width == 300.0 && custom.height == 200.0)
+    assert(custom.landscape().width == 300.0)
+
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    doc.add_page(pdf.PageSize.letter())
+    doc.add_page(pdf.PageSize.a4().landscape())
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("/MediaBox [0 0 612 792]"))
+    assert(bytes.contains("/MediaBox [0 0 841.89 595.28]"))
+    assert(bytes.contains("/Count 2"))
+}
+
+test "FlateDecode compression round-trip on content stream" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: true })
+    let page = doc.add_page()
+    page.text(72.0, 72.0, "Compressed stream round-trip verification!")
+    page.filled_rect(72.0, 100.0, 200.0, 40.0, pdf.Color.hex(0x2563EB))
+
+    let compressed_pdf = doc.to_bytes()
+    verify_pdf_structure(compressed_pdf)
+    assert(compressed_pdf.contains("/Filter /FlateDecode"))
+
+    // Extract the compressed stream payload and decompress via zlib
+    let marker = "/Filter /FlateDecode /Length "
+    let idx = compressed_pdf.index_of(marker) !!
+    let len_start = idx + marker.length
+    let len_end = compressed_pdf.index_of(" >>\nstream\n", len_start) !!
+    let stream_len = parse_uint_dec(compressed_pdf.range(len_start, len_end - len_start))
+    let data_start = len_end + " >>\nstream\n".length
+    let payload = compressed_pdf.range(data_start, stream_len)
+
+    let inflated = compress.decompress(payload, compress.Format.zlib) ! {
+        assert(false)
+        return
+    }
+    assert(inflated.contains("(Compressed stream round-trip verification!) Tj"))
+    assert(inflated.contains(" re\nf\n"))
+
+    // Compare against uncompressed mode
+    doc.compress = false
+    let uncompressed_pdf = doc.to_bytes()
+    verify_pdf_structure(uncompressed_pdf)
+    assert(!uncompressed_pdf.contains("/Filter /FlateDecode"))
+    assert(uncompressed_pdf.contains(inflated))
+}
+
+test "write_into and write_file output exact PDF bytes" {
+    let doc = pdf.Document.new()
+    doc.heading("Output Check")
+    doc.paragraph("Testing write_into and write_file.")
+    let expected = doc.to_bytes()
+
+    let buf = ByteBuffer.new()
+    doc.write_into(buf) ! { assert(false) return }
+    assert(buf.to_string() == expected)
+
+    let path = "/tmp/valk_pdf_test_output.pdf"
+    doc.write_file(path) ! { assert(false) return }
+    let on_disk = fs.read(path) ! { assert(false) return }
+    fs.delete_file(path) ! {}
+    assert(on_disk == expected)
+}
