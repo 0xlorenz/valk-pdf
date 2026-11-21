@@ -171,12 +171,12 @@ use valk.io
     /// Serializes and writes the PDF to `path`.
     + fn write_file(path: String) !Error {
         let bytes = this.to_bytes()
-        fs.write(path, bytes) ! throw .io { message: "Failed to write PDF file: " + path }
+        fs.write(path, bytes) ! throw .io("Failed to write PDF file: " + path)
     }
 
     /// Serializes and writes the PDF into `writer`.
     + fn write_into(writer: io.Writer) !Error {
         let bytes = this.to_bytes()
-        io.write_all(writer, bytes) ! throw .io { message: "Failed to write PDF to io.Writer" }
+        io.write_all(writer, bytes) ! throw .io("Failed to write PDF to io.Writer")
     }
 }

@@ -5,7 +5,7 @@ with accurate glyph measurement and word wrapping, vector drawing primitives, fl
 reports and tables with repeating headers, and JPEG / raw pixel image embedding with FlateDecode
 compression via `valk.compress`.
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 

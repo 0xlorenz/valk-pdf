@@ -1,8 +1,22 @@
 /// Thrown when building or writing a PDF fails.
 ///
-/// - `invalid_image`: the supplied image bytes or dimensions are invalid or unsupported.
-/// - `invalid_argument`: a caller passed an invalid size, dimension, or option.
-/// - `io`: writing the PDF to a file or `io.Writer` failed.
-+ error Error (invalid_image, invalid_argument, io) payload {
-    message: String ("")
+/// - `invalid_image(message)`: the supplied image bytes or dimensions are invalid or unsupported.
+/// - `invalid_argument(message)`: a caller passed an invalid size, dimension, or option.
+/// - `io(message)`: writing the PDF to a file or `io.Writer` failed.
++ union Error {
+    invalid_image(String)
+    invalid_argument(String)
+    io(String)
+
+    + get message: String {
+        return match this : String {
+            .invalid_image(msg) => msg
+            .invalid_argument(msg) => msg
+            .io(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
 }

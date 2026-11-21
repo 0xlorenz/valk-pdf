@@ -7,21 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when building or writing a PDF fails.
-+ error Error (invalid_image, invalid_argument, io) payload { message: String ("") }
-```
-
-### Error
-
-Thrown when building or writing a PDF fails.
-
-- `invalid_image`: the supplied image bytes or dimensions are invalid or unsupported.
-- `invalid_argument`: a caller passed an invalid size, dimension, or option.
-- `io`: writing the PDF to a file or `io.Writer` failed.
-
 ## Enums for 'main'
 
 ```js
@@ -558,6 +543,26 @@ Stroke color; `null` disables stroking.
 #### stroke_opacity
 
 Stroke opacity (`0.0..1.0`).
+
+```js
+// Thrown when building or writing a PDF fails.
++ union Error {
+    invalid_image(String)
+    invalid_argument(String)
+    io(String)
+
+    + get message: String
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when building or writing a PDF fails.
+
+- `invalid_image(message)`: the supplied image bytes or dimensions are invalid or unsupported.
+- `invalid_argument(message)`: a caller passed an invalid size, dimension, or option.
+- `io(message)`: writing the PDF to a file or `io.Writer` failed.
 
 ```js
 // A handle to an image embedded in a `Document`, ready to draw on any page.

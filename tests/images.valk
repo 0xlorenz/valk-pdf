@@ -68,7 +68,11 @@ test "Invalid JPEG data is rejected with invalid_image error" {
     let doc = pdf.Document.new()
 
     let rejected_bad_magic = false
-    doc.embed_jpeg("not a jpeg") ! { rejected_bad_magic = true }
+    doc.embed_jpeg("not a jpeg") ! {
+        assert(match E : bool { .invalid_image(msg) => msg.length > 0 default => false })
+        assert(E.to_string() == E.message)
+        rejected_bad_magic = true
+    }
     assert(rejected_bad_magic)
 
     // SOI + EOI without SOF
@@ -78,7 +82,10 @@ test "Invalid JPEG data is rejected with invalid_image error" {
     no_sof.write_byte(0xFF)
     no_sof.write_byte(0xD9)
     let rejected_no_sof = false
-    doc.embed_jpeg(no_sof) ! { rejected_no_sof = true }
+    doc.embed_jpeg(no_sof) ! {
+        assert(match E : bool { .invalid_image(_) => true default => false })
+        rejected_no_sof = true
+    }
     assert(rejected_no_sof)
 }
 

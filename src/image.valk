@@ -49,13 +49,13 @@ struct JpegInfo {
 fn parse_jpeg_info(data: local &[u8]) JpegInfo !Error {
     let len = data.length
     if len < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        throw .invalid_image { message: "Not a valid JPEG image (missing SOI marker)" }
+        throw .invalid_image("Not a valid JPEG image (missing SOI marker)")
     }
     let pos: uint = 2
     while pos < len {
         // Find next 0xFF marker prefix
         if data[pos] != 0xFF {
-            throw .invalid_image { message: "Malformed JPEG marker stream" }
+            throw .invalid_image("Malformed JPEG marker stream")
         }
         while pos < len && data[pos] == 0xFF : pos++
         if pos >= len : break
@@ -72,37 +72,37 @@ fn parse_jpeg_info(data: local &[u8]) JpegInfo !Error {
         }
 
         if pos + 2 > len {
-            throw .invalid_image { message: "Truncated JPEG segment length" }
+            throw .invalid_image("Truncated JPEG segment length")
         }
         let seg_len = (data[pos].to(uint) << 8) | data[pos + 1].to(uint)
         if seg_len < 2 || pos + seg_len > len {
-            throw .invalid_image { message: "Invalid JPEG segment length" }
+            throw .invalid_image("Invalid JPEG segment length")
         }
 
         // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive)
         if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
             if seg_len < 8 {
-                throw .invalid_image { message: "Truncated JPEG SOF header" }
+                throw .invalid_image("Truncated JPEG SOF header")
             }
             let precision = data[pos + 2]
             if precision != 8 {
-                throw .invalid_image { message: "Unsupported JPEG bit precision (only 8-bit is supported)" }
+                throw .invalid_image("Unsupported JPEG bit precision (only 8-bit is supported)")
             }
             let height = (data[pos + 3].to(uint) << 8) | data[pos + 4].to(uint)
             let width = (data[pos + 5].to(uint) << 8) | data[pos + 6].to(uint)
             let components = data[pos + 7]
             if width == 0 || height == 0 {
-                throw .invalid_image { message: "JPEG has zero width or height" }
+                throw .invalid_image("JPEG has zero width or height")
             }
             if components != 1 && components != 3 && components != 4 {
-                throw .invalid_image { message: "Unsupported JPEG component count" }
+                throw .invalid_image("Unsupported JPEG component count")
             }
             return JpegInfo { width: width, height: height, channels: components }
         }
 
         pos += seg_len
     }
-    throw .invalid_image { message: "JPEG image missing SOF0/SOF1/SOF2 frame header" }
+    throw .invalid_image("JPEG image missing SOF0/SOF1/SOF2 frame header")
 }
 
 fn copy_slice_to_string(data: local &[u8]) String {
@@ -113,15 +113,15 @@ fn copy_slice_to_string(data: local &[u8]) String {
 
 fn build_raw_image_entry(id: uint, width: uint, height: uint, channels: u8, pixels: local &[u8]) ImageEntry !Error {
     if width == 0 || height == 0 {
-        throw .invalid_image { message: "Image width and height must be greater than zero" }
+        throw .invalid_image("Image width and height must be greater than zero")
     }
     if channels != 1 && channels != 3 && channels != 4 {
-        throw .invalid_image { message: "Image channels must be 1 (Grayscale), 3 (RGB), or 4 (RGBA)" }
+        throw .invalid_image("Image channels must be 1 (Grayscale), 3 (RGB), or 4 (RGBA)")
     }
     let pixel_count = width * height
     let expected = pixel_count * channels.to(uint)
     if pixels.length != expected {
-        throw .invalid_image { message: "Pixel buffer length does not match width * height * channels" }
+        throw .invalid_image("Pixel buffer length does not match width * height * channels")
     }
 
     if channels == 4 {

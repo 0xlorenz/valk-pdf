@@ -7,13 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when building or writing a PDF fails.
-+ error Error (invalid_image, invalid_argument, io) payload { message: String ("") }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -209,6 +202,18 @@ Namespaces: [main](#main)
     + stroke_color: ?Color
     // Stroke opacity (`0.0..1.0`).
     + stroke_opacity: float
+}
+```
+
+```js
+// Thrown when building or writing a PDF fails.
++ union Error {
+    invalid_image(String)
+    invalid_argument(String)
+    io(String)
+
+    + get message: String
+    + fn to_string() String
 }
 ```
 
