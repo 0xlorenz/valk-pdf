@@ -1,40 +1,121 @@
 use valk.compress
+use valk.io
 
-/// Serializes `doc` into a complete, valid PDF 1.4 byte stream.
-fn serialize_document(doc: Document) String {
+value MAX_XREF_OFFSET (9999999999)
+
+/// Byte-counting buffered stream writer used to emit PDF objects directly to any `io.Writer`
+/// without buffering the entire PDF in memory.
+class PdfStreamWriter {
+    writer: io.Writer
+    bytes_written: uint (0)
+    scratch: ByteBuffer
+
+    static fn new(writer: io.Writer) PdfStreamWriter {
+        return PdfStreamWriter {
+            writer: writer
+            scratch: ByteBuffer.new(2048)
+        }
+    }
+
+    fn pos() uint {
+        return this.bytes_written + this.scratch.length
+    }
+
+    fn flush() !Error {
+        if this.scratch.length == 0 : return
+        let view = this.scratch.view()
+        io.write_all(this.writer, view) ! throw .io("Failed to write PDF bytes to io.Writer")
+        this.bytes_written += view.length
+        this.scratch.clear()
+    }
+
+    fn write_raw(data: local &[u8]) !Error {
+        if data.length == 0 : return
+        this.flush() !>
+        io.write_all(this.writer, data) ! throw .io("Failed to write PDF stream payload to io.Writer")
+        this.bytes_written += data.length
+    }
+
+    fn record_offset(offsets: Array[uint], obj_id: uint) !Error {
+        let p = this.pos()
+        if p > MAX_XREF_OFFSET {
+            throw .invalid_argument("PDF byte offset exceeds PDF 1.4 10-digit xref limit")
+        }
+        offsets[obj_id] = p
+    }
+}
+
+struct CustomFontObjIds {
+    type0_id: uint (0)
+    cid_id: uint (0)
+    desc_id: uint (0)
+    stream_id: uint (0)
+    tounicode_id: uint (0)
+}
+
+struct OutlineNode {
+    bookmark: BookmarkEntry
+    obj_id: uint (0)
+    parent: int (-1)
+    prev: int (-1)
+    next: int (-1)
+    first: int (-1)
+    last: int (-1)
+    count: uint (0)
+}
+
+/// Streams a complete, valid PDF 1.4 document directly into `writer`.
+fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
     let page_count = doc.pages.length
-    let render_pages = Array[Page]{}
-
-    // Build an effective page list (if empty, produce a single blank page so PDF is valid)
+    let body_pages = Array[Page]{}
     if page_count == 0 {
-        let blank = Page.new(doc.page_size, 1)
-        render_header_footer(doc, blank, 1, 1)
-        render_pages.append(blank)
+        body_pages.append(Page.new(doc.page_size, 1))
     } else {
-        let idx: uint = 0
-        while idx < page_count {
-            let src = doc.pages[idx]
-            let clone = clone_page_for_render(src)
-            render_header_footer(doc, clone, idx + 1, page_count)
-            render_pages.append(clone)
-            idx++
+        each doc.pages as p {
+            body_pages.append(p)
         }
     }
 
-    let total_pages = render_pages.length
+    let total_pages = body_pages.length
+    let has_hf = isset(doc.header) || doc.header_text.length > 0 || isset(doc.footer) || doc.footer_text.length > 0
 
-    // Collect which fonts are used across all pages
+    // Render headers/footers into lightweight overlay pages without cloning body page streams
+    let overlay_pages = Array[?Page]{}
+    let pi: uint = 0
+    while pi < total_pages {
+        if has_hf {
+            let body = body_pages[pi]
+            let ov = Page.new(PageSize { width: body.width, height: body.height }, pi + 1, body.ext_gstates.length)
+            render_header_footer(doc, ov, pi + 1, total_pages)
+            if ov.stream.length > 0 || ov.annotations.length > 0 {
+                overlay_pages.append(ov)
+            } else {
+                overlay_pages.append(null)
+            }
+        } else {
+            overlay_pages.append(null)
+        }
+        pi++
+    }
+
+    // Collect referenced Type1 fonts, custom TTF fonts, and images (skip unreferenced resources!)
     let used_fonts: [bool x 14] = { false... }
-    each render_pages as p {
-        let f: uint = 0
-        while f < FONT_COUNT {
-            if p.used_fonts[f] : used_fonts[f] = true
-            f++
+    let used_custom_fonts = Array[bool]{}
+    each doc.fonts as _ { used_custom_fonts.append(false) }
+    let used_images = Array[bool]{}
+    each doc.images as _ { used_images.append(false) }
+
+    pi = 0
+    while pi < total_pages {
+        collect_page_usage(body_pages[pi], used_fonts, used_custom_fonts, used_images)
+        let ov = overlay_pages[pi]
+        if isset(ov) {
+            collect_page_usage(ov, used_fonts, used_custom_fonts, used_images)
         }
+        pi++
     }
 
-    // Assign PDF object numbers:
-    // 1 = Catalog, 2 = Pages
+    // Assign PDF object numbers: 1 = Catalog, 2 = Pages
     let next_id: uint = 3
 
     let info_id: uint = 0
@@ -43,7 +124,7 @@ fn serialize_document(doc: Document) String {
         next_id++
     }
 
-    // Font object IDs
+    // Standard Type1 font object IDs
     let font_ids: [uint x 14] = { 0... }
     let fi: uint = 0
     while fi < FONT_COUNT {
@@ -54,39 +135,123 @@ fn serialize_document(doc: Document) String {
         fi++
     }
 
-    // Image XObject IDs (+ optional SMask ID for RGBA images)
-    let img_obj_ids = Array[uint]{}
-    let img_smask_ids = Array[uint]{}
-    each doc.images as img {
-        img_obj_ids.append(next_id)
-        next_id++
-        if isset(img.alpha) {
-            img_smask_ids.append(next_id)
-            next_id++
+    // Embedded TrueType font object IDs (5 objects per used font)
+    let cf_ids = Array[CustomFontObjIds]{}
+    let cfi: uint = 0
+    while cfi < doc.fonts.length {
+        if used_custom_fonts[cfi] {
+            let ids = CustomFontObjIds {
+                type0_id: next_id
+                cid_id: next_id + 1
+                desc_id: next_id + 2
+                stream_id: next_id + 3
+                tounicode_id: next_id + 4
+            }
+            next_id += 5
+            cf_ids.append(ids)
         } else {
-            img_smask_ids.append(0)
+            cf_ids.append(CustomFontObjIds{})
         }
+        cfi++
     }
 
-    // Per-page ExtGState object IDs, content stream IDs, and page object IDs
+    // Referenced Image XObject IDs (+ optional SMask ID)
+    let img_obj_ids = Array[uint]{}
+    let img_smask_ids = Array[uint]{}
+    let ii: uint = 0
+    while ii < doc.images.length {
+        if used_images[ii] {
+            let img = doc.images[ii]
+            img_obj_ids.append(next_id)
+            next_id++
+            if isset(img.alpha) {
+                img_smask_ids.append(next_id)
+                next_id++
+            } else {
+                img_smask_ids.append(0)
+            }
+        } else {
+            img_obj_ids.append(0)
+            img_smask_ids.append(0)
+        }
+        ii++
+    }
+
+    // Per-page ExtGState IDs, content stream IDs, link annotation IDs, and Page object IDs
     let page_gs_ids = Array[Array[uint]]{}
-    let page_content_ids = Array[uint]{}
+    let page_ov_gs_ids = Array[Array[uint]]{}
+    let page_body_cids = Array[uint]{}
+    let page_ov_cids = Array[uint]{}
+    let page_annots = Array[Array[LinkAnnotation]]{}
+    let page_annot_ids = Array[Array[uint]]{}
     let page_obj_ids = Array[uint]{}
-    each render_pages as p {
+
+    pi = 0
+    while pi < total_pages {
+        let body = body_pages[pi]
+        let ov = overlay_pages[pi]
+
         let gs_ids = Array[uint]{}
-        each p.ext_gstates as _ {
+        each body.ext_gstates as _ {
             gs_ids.append(next_id)
             next_id++
         }
         page_gs_ids.append(gs_ids)
-        page_content_ids.append(next_id)
+
+        let ov_gs_ids = Array[uint]{}
+        if isset(ov) {
+            each ov.ext_gstates as _ {
+                ov_gs_ids.append(next_id)
+                next_id++
+            }
+        }
+        page_ov_gs_ids.append(ov_gs_ids)
+
+        page_body_cids.append(next_id)
         next_id++
+
+        if isset(ov) && ov.stream.length > 0 {
+            page_ov_cids.append(next_id)
+            next_id++
+        } else {
+            page_ov_cids.append(0)
+        }
+
+        let valid_annots = Array[LinkAnnotation]{}
+        let a_ids = Array[uint]{}
+        append_valid_annotations(body.annotations, total_pages, valid_annots)
+        if isset(ov) {
+            append_valid_annotations(ov.annotations, total_pages, valid_annots)
+        }
+        each valid_annots as _ {
+            a_ids.append(next_id)
+            next_id++
+        }
+        page_annots.append(valid_annots)
+        page_annot_ids.append(a_ids)
+
         page_obj_ids.append(next_id)
         next_id++
+        pi++
+    }
+
+    // Document Outlines / Bookmarks tree
+    let outlines_root_id: uint = 0
+    let outline_nodes = Array[OutlineNode]{}
+    let outline_root_first: int = -1
+    let outline_root_last: int = -1
+    let outline_root_count: uint = 0
+    if doc.bookmarks.length > 0 {
+        outlines_root_id = next_id
+        next_id++
+        let rf, rl, rc = build_outline_tree(doc.bookmarks, total_pages, outline_nodes, next_id)
+        outline_root_first = rf
+        outline_root_last = rl
+        outline_root_count = rc
+        next_id += outline_nodes.length
     }
 
     let total_objects = next_id - 1
-    // offsets[id] stores byte offset of object `id` (1..total_objects)
     let offsets = Array[uint]{}
     let oi: uint = 0
     while oi <= total_objects {
@@ -94,7 +259,8 @@ fn serialize_document(doc: Document) String {
         oi++
     }
 
-    let out = ByteBuffer.new(4096)
+    let sw = PdfStreamWriter.new(writer)
+    let out = sw.scratch
 
     // PDF 1.4 Header + binary marker comment
     out.write("\%PDF-1.4\n\%")
@@ -105,13 +271,19 @@ fn serialize_document(doc: Document) String {
     out.write_byte('\n')
 
     // Object 1: Catalog
-    offsets[1] = out.length
-    out.write("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    sw.record_offset(offsets, 1) !>
+    out.write("1 0 obj\n<< /Type /Catalog /Pages 2 0 R")
+    if outlines_root_id > 0 {
+        out.write(" /Outlines ")
+        out.write_uint_ascii(outlines_root_id)
+        out.write(" 0 R")
+    }
+    out.write(" >>\nendobj\n")
 
     // Object 2: Pages tree
-    offsets[2] = out.length
+    sw.record_offset(offsets, 2) !>
     out.write("2 0 obj\n<< /Type /Pages /Kids [")
-    let pi: uint = 0
+    pi = 0
     while pi < total_pages {
         if pi > 0 : out.write_byte(' ')
         out.write_uint_ascii(page_obj_ids[pi])
@@ -124,7 +296,7 @@ fn serialize_document(doc: Document) String {
 
     // Optional Info object
     if info_id > 0 {
-        offsets[info_id] = out.length
+        sw.record_offset(offsets, info_id) !>
         out.write_uint_ascii(info_id)
         out.write(" 0 obj\n<<")
         if doc.metadata.title.length > 0 {
@@ -143,9 +315,21 @@ fn serialize_document(doc: Document) String {
             out.write(" /Creator ")
             write_pdf_text_string(out, doc.metadata.creator)
         }
+        if doc.metadata.producer.length > 0 {
+            out.write(" /Producer ")
+            write_pdf_text_string(out, doc.metadata.producer)
+        }
         if doc.metadata.keywords.length > 0 {
             out.write(" /Keywords ")
             write_pdf_text_string(out, doc.metadata.keywords)
+        }
+        if doc.metadata.creation_date.length > 0 {
+            out.write(" /CreationDate ")
+            write_pdf_literal_string(out, doc.metadata.creation_date)
+        }
+        if doc.metadata.mod_date.length > 0 {
+            out.write(" /ModDate ")
+            write_pdf_literal_string(out, doc.metadata.mod_date)
         }
         out.write(" >>\nendobj\n")
     }
@@ -156,7 +340,7 @@ fn serialize_document(doc: Document) String {
         let oid = font_ids[fi]
         if oid > 0 {
             let font = font_from_index(fi)
-            offsets[oid] = out.length
+            sw.record_offset(offsets, oid) !>
             out.write_uint_ascii(oid)
             out.write(" 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /")
             out.write(font_pdf_name(font))
@@ -167,143 +351,119 @@ fn serialize_document(doc: Document) String {
         }
         fi++
     }
+    sw.flush() !>
 
-    // Image XObjects (and SMask objects for RGBA images)
-    let ii: uint = 0
+    // Embedded TrueType Unicode fonts (Type0 / CIDFontType2 / FontDescriptor / FontFile2 / ToUnicode)
+    cfi = 0
+    while cfi < doc.fonts.length {
+        let ids = cf_ids[cfi]
+        if ids.type0_id > 0 {
+            emit_truetype_font_objects(sw, offsets, doc.fonts[cfi], ids, doc.compress) !>
+        }
+        cfi++
+    }
+
+    // Referenced Image XObjects (and SMask objects for images with alpha)
+    ii = 0
     while ii < doc.images.length {
-        let img = doc.images[ii]
         let oid = img_obj_ids[ii]
-        let smask_id = img_smask_ids[ii]
-
-        offsets[oid] = out.length
-        out.write_uint_ascii(oid)
-        out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
-        out.write_uint_ascii(img.width)
-        out.write(" /Height ")
-        out.write_uint_ascii(img.height)
-        out.write(" /BitsPerComponent 8")
-
-        if img.kind == ImageKind.jpeg {
-            out.write(" /ColorSpace ")
-            if img.channels == 1 {
-                out.write("/DeviceGray")
-            } else if img.channels == 4 {
-                out.write("/DeviceCMYK")
-            } else {
-                out.write("/DeviceRGB")
-            }
-            out.write(" /Filter /DCTDecode /Length ")
-            out.write_uint_ascii(img.data.length)
-            out.write(" >>\nstream\n")
-            out.write(img.data)
-            out.write("\nendstream\nendobj\n")
-        } else {
-            out.write(" /ColorSpace ")
-            if img.channels == 1 {
-                out.write("/DeviceGray")
-            } else {
-                out.write("/DeviceRGB")
-            }
-            if smask_id > 0 {
-                out.write(" /SMask ")
-                out.write_uint_ascii(smask_id)
-                out.write(" 0 R")
-            }
-            let payload = doc.compress ? compress.compress(img.data, compress.Format.zlib) : img.data
-            if doc.compress {
-                out.write(" /Filter /FlateDecode")
-            }
-            out.write(" /Length ")
-            out.write_uint_ascii(payload.length)
-            out.write(" >>\nstream\n")
-            out.write(payload)
-            out.write("\nendstream\nendobj\n")
-
-            let alpha_data = img.alpha
-            if smask_id > 0 && isset(alpha_data) {
-                offsets[smask_id] = out.length
-                out.write_uint_ascii(smask_id)
-                out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
-                out.write_uint_ascii(img.width)
-                out.write(" /Height ")
-                out.write_uint_ascii(img.height)
-                out.write(" /ColorSpace /DeviceGray /BitsPerComponent 8")
-                let alpha_payload = doc.compress ? compress.compress(alpha_data, compress.Format.zlib) : alpha_data
-                if doc.compress {
-                    out.write(" /Filter /FlateDecode")
-                }
-                out.write(" /Length ")
-                out.write_uint_ascii(alpha_payload.length)
-                out.write(" >>\nstream\n")
-                out.write(alpha_payload)
-                out.write("\nendstream\nendobj\n")
-            }
+        if oid > 0 {
+            let img = doc.images[ii]
+            let smask_id = img_smask_ids[ii]
+            emit_image_objects(sw, offsets, img, oid, smask_id, doc.compress) !>
         }
         ii++
     }
 
-    // Per-page ExtGState objects, content streams, and Page objects
+    // Per-page ExtGState objects, content streams, link annotations, and Page objects
     pi = 0
     while pi < total_pages {
-        let p = render_pages[pi]
+        let body = body_pages[pi]
+        let ov = overlay_pages[pi]
         let gs_ids = page_gs_ids[pi]
+        let ov_gs_ids = page_ov_gs_ids[pi]
 
-        let gi: uint = 0
-        while gi < p.ext_gstates.length {
-            let gs = p.ext_gstates[gi]
-            let gid = gs_ids[gi]
-            offsets[gid] = out.length
-            out.write_uint_ascii(gid)
-            out.write(" 0 obj\n<< /Type /ExtGState /ca ")
-            write_pdf_num(out, gs.fill_opacity)
-            out.write(" /CA ")
-            write_pdf_num(out, gs.stroke_opacity)
+        emit_ext_gstates(sw, offsets, body.ext_gstates, gs_ids) !>
+        if isset(ov) {
+            emit_ext_gstates(sw, offsets, ov.ext_gstates, ov_gs_ids) !>
+        }
+
+        // Body content stream (zero-copy view of ByteBuffer!)
+        let body_cid = page_body_cids[pi]
+        emit_content_stream(sw, offsets, body_cid, body.stream.view(), doc.compress) !>
+
+        // Optional overlay (header/footer) content stream
+        let ov_cid = page_ov_cids[pi]
+        if ov_cid > 0 && isset(ov) {
+            emit_content_stream(sw, offsets, ov_cid, ov.stream.view(), doc.compress) !>
+        }
+
+        // Link annotation objects
+        let annots = page_annots[pi]
+        let a_ids = page_annot_ids[pi]
+        let ai: uint = 0
+        while ai < annots.length {
+            let ann = annots[ai]
+            let aid = a_ids[ai]
+            sw.record_offset(offsets, aid) !>
+            out.write_uint_ascii(aid)
+            out.write(" 0 obj\n<< /Type /Annot /Subtype /Link /Rect [")
+            write_pdf_num(out, ann.x)
+            out.write_byte(' ')
+            write_pdf_num(out, body.pdf_y(ann.y + ann.h))
+            out.write_byte(' ')
+            write_pdf_num(out, ann.x + ann.w)
+            out.write_byte(' ')
+            write_pdf_num(out, body.pdf_y(ann.y))
+            out.write("] /Border [0 0 0]")
+            if ann.kind == LinkKind.uri {
+                out.write(" /A << /Type /Action /S /URI /URI ")
+                write_pdf_literal_string(out, ann.url)
+                out.write(" >>")
+            } else {
+                let target_idx = ann.target_page - 1
+                let target_page = body_pages[target_idx]
+                out.write(" /Dest [")
+                out.write_uint_ascii(page_obj_ids[target_idx])
+                out.write(" 0 R /XYZ null ")
+                write_pdf_num(out, target_page.pdf_y(ann.target_y))
+                out.write(" null]")
+            }
             out.write(" >>\nendobj\n")
-            gi++
+            ai++
         }
-
-        // Content stream object
-        let cid = page_content_ids[pi]
-        let raw_stream = p.stream.to_string()
-        let stream_bytes = doc.compress ? compress.compress(raw_stream, compress.Format.zlib) : raw_stream
-
-        offsets[cid] = out.length
-        out.write_uint_ascii(cid)
-        out.write(" 0 obj\n<< ")
-        if doc.compress {
-            out.write("/Filter /FlateDecode ")
-        }
-        out.write("/Length ")
-        out.write_uint_ascii(stream_bytes.length)
-        out.write(" >>\nstream\n")
-        out.write(stream_bytes)
-        out.write("\nendstream\nendobj\n")
 
         // Page object
         let pid = page_obj_ids[pi]
-        offsets[pid] = out.length
+        sw.record_offset(offsets, pid) !>
         out.write_uint_ascii(pid)
         out.write(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
-        write_pdf_num(out, p.width)
+        write_pdf_num(out, body.width)
         out.write_byte(' ')
-        write_pdf_num(out, p.height)
+        write_pdf_num(out, body.height)
         out.write("] /Resources <<")
 
-        // Page font resources
+        // Page font resources (Type1 + custom TTF, merged from body + overlay)
+        let page_t1: [bool x 14] = { false... }
         let any_fonts = false
         fi = 0
         while fi < FONT_COUNT {
-            if p.used_fonts[fi] {
+            if body.used_fonts[fi] || (isset(ov) && ov.used_fonts[fi]) {
+                page_t1[fi] = true
                 any_fonts = true
-                break
             }
             fi++
         }
+        let page_cf = Array[uint]{}
+        merge_unique_ids(body.used_custom_fonts, page_cf)
+        if isset(ov) : merge_unique_ids(ov.used_custom_fonts, page_cf)
+        if page_cf.length > 0 : any_fonts = true
+
         if any_fonts {
             out.write(" /Font <<")
             fi = 0
             while fi < FONT_COUNT {
-                if p.used_fonts[fi] {
+                if page_t1[fi] {
                     out.write(" /")
                     out.write(font_resource_name(font_from_index(fi)))
                     out.write_byte(' ')
@@ -312,14 +472,29 @@ fn serialize_document(doc: Document) String {
                 }
                 fi++
             }
+            each page_cf as cf_id {
+                if cf_id >= 1 && cf_id <= cf_ids.length {
+                    let t0 = cf_ids[cf_id - 1].type0_id
+                    if t0 > 0 {
+                        out.write(" /CF")
+                        out.write_uint_ascii(cf_id)
+                        out.write_byte(' ')
+                        out.write_uint_ascii(t0)
+                        out.write(" 0 R")
+                    }
+                }
+            }
             out.write(" >>")
         }
 
-        // Page image XObject resources
-        if p.used_images.length > 0 {
+        // Page image XObject resources (merged from body + overlay)
+        let page_imgs = Array[uint]{}
+        merge_unique_ids(body.used_images, page_imgs)
+        if isset(ov) : merge_unique_ids(ov.used_images, page_imgs)
+        if page_imgs.length > 0 {
             out.write(" /XObject <<")
-            each p.used_images as img_id {
-                if img_id >= 1 && img_id <= img_obj_ids.length {
+            each page_imgs as img_id {
+                if img_id >= 1 && img_id <= img_obj_ids.length && img_obj_ids[img_id - 1] > 0 {
                     out.write(" /Im")
                     out.write_uint_ascii(img_id)
                     out.write_byte(' ')
@@ -330,40 +505,134 @@ fn serialize_document(doc: Document) String {
             out.write(" >>")
         }
 
-        // Page ExtGState resources
-        if p.ext_gstates.length > 0 {
+        // Page ExtGState resources (body + overlay)
+        let has_gs = body.ext_gstates.length > 0 || (isset(ov) && ov.ext_gstates.length > 0)
+        if has_gs {
             out.write(" /ExtGState <<")
-            gi = 0
-            while gi < p.ext_gstates.length {
+            let gi: uint = 0
+            while gi < body.ext_gstates.length {
                 out.write(" /GS")
-                out.write_uint_ascii(p.ext_gstates[gi].id)
+                out.write_uint_ascii(body.ext_gstates[gi].id)
                 out.write_byte(' ')
                 out.write_uint_ascii(gs_ids[gi])
                 out.write(" 0 R")
                 gi++
             }
+            if isset(ov) {
+                gi = 0
+                while gi < ov.ext_gstates.length {
+                    out.write(" /GS")
+                    out.write_uint_ascii(ov.ext_gstates[gi].id)
+                    out.write_byte(' ')
+                    out.write_uint_ascii(ov_gs_ids[gi])
+                    out.write(" 0 R")
+                    gi++
+                }
+            }
             out.write(" >>")
         }
 
         out.write(" >> /Contents ")
-        out.write_uint_ascii(cid)
-        out.write(" 0 R >>\nendobj\n")
+        if ov_cid > 0 {
+            out.write_byte('[')
+            out.write_uint_ascii(body_cid)
+            out.write(" 0 R ")
+            out.write_uint_ascii(ov_cid)
+            out.write(" 0 R]")
+        } else {
+            out.write_uint_ascii(body_cid)
+            out.write(" 0 R")
+        }
 
+        if a_ids.length > 0 {
+            out.write(" /Annots [")
+            ai = 0
+            while ai < a_ids.length {
+                if ai > 0 : out.write_byte(' ')
+                out.write_uint_ascii(a_ids[ai])
+                out.write(" 0 R")
+                ai++
+            }
+            out.write_byte(']')
+        }
+
+        out.write(" >>\nendobj\n")
+        sw.flush() !>
         pi++
     }
 
-    // Cross-reference table (xref)
-    let xref_offset = out.length
+    // Outlines root + items
+    if outlines_root_id > 0 {
+        sw.record_offset(offsets, outlines_root_id) !>
+        out.write_uint_ascii(outlines_root_id)
+        out.write(" 0 obj\n<< /Type /Outlines")
+        if outline_root_first >= 0 {
+            out.write(" /First ")
+            out.write_uint_ascii(outline_nodes[outline_root_first.to(uint)].obj_id)
+            out.write(" 0 R /Last ")
+            out.write_uint_ascii(outline_nodes[outline_root_last.to(uint)].obj_id)
+            out.write(" 0 R /Count ")
+            out.write_uint_ascii(outline_root_count)
+        }
+        out.write(" >>\nendobj\n")
+
+        each outline_nodes as node {
+            sw.record_offset(offsets, node.obj_id) !>
+            out.write_uint_ascii(node.obj_id)
+            out.write(" 0 obj\n<< /Title ")
+            write_pdf_text_string(out, node.bookmark.title)
+            out.write(" /Parent ")
+            let parent_oid = node.parent >= 0 ? outline_nodes[node.parent.to(uint)].obj_id : outlines_root_id
+            out.write_uint_ascii(parent_oid)
+            out.write(" 0 R")
+            if node.prev >= 0 {
+                out.write(" /Prev ")
+                out.write_uint_ascii(outline_nodes[node.prev.to(uint)].obj_id)
+                out.write(" 0 R")
+            }
+            if node.next >= 0 {
+                out.write(" /Next ")
+                out.write_uint_ascii(outline_nodes[node.next.to(uint)].obj_id)
+                out.write(" 0 R")
+            }
+            if node.first >= 0 {
+                out.write(" /First ")
+                out.write_uint_ascii(outline_nodes[node.first.to(uint)].obj_id)
+                out.write(" 0 R /Last ")
+                out.write_uint_ascii(outline_nodes[node.last.to(uint)].obj_id)
+                out.write(" 0 R /Count ")
+                out.write_uint_ascii(node.count)
+            }
+            let pidx = node.bookmark.page_num - 1
+            let target_p = body_pages[pidx]
+            out.write(" /Dest [")
+            out.write_uint_ascii(page_obj_ids[pidx])
+            out.write(" 0 R /XYZ null ")
+            write_pdf_num(out, target_p.pdf_y(node.bookmark.y))
+            out.write(" null] >>\nendobj\n")
+        }
+        sw.flush() !>
+    }
+
+    // Cross-reference table (xref) using zero-allocation stack-formatted 20-byte entries
+    let xref_offset = sw.pos()
+    if xref_offset > MAX_XREF_OFFSET {
+        throw .invalid_argument("PDF xref table offset exceeds PDF 1.4 10-digit limit")
+    }
     out.write("xref\n0 ")
     out.write_uint_ascii(total_objects + 1)
     out.write("\n0000000000 65535 f \n")
     let id: uint = 1
     while id <= total_objects {
         write_xref_entry(out, offsets[id])
+        if out.length >= 4096 {
+            sw.flush() !>
+        }
         id++
     }
 
-    // Trailer
+    // Trailer with deterministic /ID
+    let doc_id_hex = compute_document_id_hex(doc, total_pages, total_objects, xref_offset)
     out.write("trailer\n<< /Size ")
     out.write_uint_ascii(total_objects + 1)
     out.write(" /Root 1 0 R")
@@ -372,54 +641,437 @@ fn serialize_document(doc: Document) String {
         out.write_uint_ascii(info_id)
         out.write(" 0 R")
     }
-    out.write(" >>\nstartxref\n")
+    out.write(" /ID [<")
+    out.write(doc_id_hex)
+    out.write("> <")
+    out.write(doc_id_hex)
+    out.write(">] >>\nstartxref\n")
     out.write_uint_ascii(xref_offset)
     out.write("\n\%\%EOF\n")
 
+    sw.flush() !>
+}
+
+fn collect_page_usage(page: Page, used_fonts: local mut &[bool], used_custom_fonts: Array[bool], used_images: Array[bool]) {
+    let f: uint = 0
+    while f < FONT_COUNT {
+        if page.used_fonts[f] : used_fonts[f] = true
+        f++
+    }
+    each page.used_custom_fonts as cf_id {
+        if cf_id >= 1 && cf_id <= used_custom_fonts.length {
+            used_custom_fonts[cf_id - 1] = true
+        }
+    }
+    each page.used_images as img_id {
+        if img_id >= 1 && img_id <= used_images.length {
+            used_images[img_id - 1] = true
+        }
+    }
+}
+
+fn merge_unique_ids(src: Array[uint], dst: Array[uint]) {
+    each src as id {
+        let found = false
+        each dst as existing {
+            if existing == id {
+                found = true
+                break
+            }
+        }
+        if !found : dst.append(id)
+    }
+}
+
+fn append_valid_annotations(src: Array[LinkAnnotation], total_pages: uint, dst: Array[LinkAnnotation]) {
+    each src as ann {
+        if ann.kind == LinkKind.page {
+            if ann.target_page >= 1 && ann.target_page <= total_pages {
+                dst.append(ann)
+            }
+        } else if ann.url.length > 0 {
+            dst.append(ann)
+        }
+    }
+}
+
+fn emit_ext_gstates(sw: PdfStreamWriter, offsets: Array[uint], gstates: Array[ExtGStateEntry], gs_ids: Array[uint]) !Error {
+    let out = sw.scratch
+    let gi: uint = 0
+    while gi < gstates.length {
+        let gs = gstates[gi]
+        let gid = gs_ids[gi]
+        sw.record_offset(offsets, gid) !>
+        out.write_uint_ascii(gid)
+        out.write(" 0 obj\n<< /Type /ExtGState /ca ")
+        write_pdf_num(out, gs.fill_opacity)
+        out.write(" /CA ")
+        write_pdf_num(out, gs.stroke_opacity)
+        out.write(" >>\nendobj\n")
+        gi++
+    }
+}
+
+fn emit_content_stream(sw: PdfStreamWriter, offsets: Array[uint], cid: uint, raw: local &[u8], use_compress: bool) !Error {
+    let out = sw.scratch
+    sw.record_offset(offsets, cid) !>
+    out.write_uint_ascii(cid)
+    out.write(" 0 obj\n<< ")
+    if use_compress {
+        let compressed = compress.compress(raw, compress.Format.zlib)
+        out.write("/Filter /FlateDecode /Length ")
+        out.write_uint_ascii(compressed.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(compressed) !>
+    } else {
+        out.write("/Length ")
+        out.write_uint_ascii(raw.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(raw) !>
+    }
+    out.write("\nendstream\nendobj\n")
+}
+
+fn emit_image_objects(sw: PdfStreamWriter, offsets: Array[uint], img: ImageEntry, oid: uint, smask_id: uint, use_compress: bool) !Error {
+    let out = sw.scratch
+    sw.record_offset(offsets, oid) !>
+    out.write_uint_ascii(oid)
+    out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+    out.write_uint_ascii(img.width)
+    out.write(" /Height ")
+    out.write_uint_ascii(img.height)
+    out.write(" /BitsPerComponent 8")
+
+    if img.kind == ImageKind.jpeg {
+        out.write(" /ColorSpace ")
+        if img.channels == 1 {
+            out.write("/DeviceGray")
+        } else if img.channels == 4 {
+            out.write("/DeviceCMYK")
+        } else {
+            out.write("/DeviceRGB")
+        }
+        if img.channels == 4 && img.invert_cmyk {
+            out.write(" /Decode [1 0 1 0 1 0 1 0]")
+        }
+        out.write(" /Filter /DCTDecode /Length ")
+        out.write_uint_ascii(img.data.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(img.data) !>
+        out.write("\nendstream\nendobj\n")
+        sw.flush() !>
+        return
+    }
+
+    out.write(" /ColorSpace ")
+    if img.channels == 1 || img.channels == 2 {
+        out.write("/DeviceGray")
+    } else {
+        out.write("/DeviceRGB")
+    }
+    if smask_id > 0 {
+        out.write(" /SMask ")
+        out.write_uint_ascii(smask_id)
+        out.write(" 0 R")
+    }
+    if use_compress {
+        let payload = compress.compress(img.data, compress.Format.zlib)
+        out.write(" /Filter /FlateDecode /Length ")
+        out.write_uint_ascii(payload.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(payload) !>
+    } else {
+        out.write(" /Length ")
+        out.write_uint_ascii(img.data.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(img.data) !>
+    }
+    out.write("\nendstream\nendobj\n")
+
+    let alpha_data = img.alpha
+    if smask_id > 0 && isset(alpha_data) {
+        sw.record_offset(offsets, smask_id) !>
+        out.write_uint_ascii(smask_id)
+        out.write(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+        out.write_uint_ascii(img.width)
+        out.write(" /Height ")
+        out.write_uint_ascii(img.height)
+        out.write(" /ColorSpace /DeviceGray /BitsPerComponent 8")
+        if use_compress {
+            let alpha_payload = compress.compress(alpha_data, compress.Format.zlib)
+            out.write(" /Filter /FlateDecode /Length ")
+            out.write_uint_ascii(alpha_payload.length)
+            out.write(" >>\nstream\n")
+            sw.write_raw(alpha_payload) !>
+        } else {
+            out.write(" /Length ")
+            out.write_uint_ascii(alpha_data.length)
+            out.write(" >>\nstream\n")
+            sw.write_raw(alpha_data) !>
+        }
+        out.write("\nendstream\nendobj\n")
+    }
+    sw.flush() !>
+}
+
+fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: FontRef, ids: CustomFontObjIds, use_compress: bool) !Error {
+    let out = sw.scratch
+
+    // 1. Type0 Font object
+    sw.record_offset(offsets, ids.type0_id) !>
+    out.write_uint_ascii(ids.type0_id)
+    out.write(" 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /")
+    out.write(font.name)
+    out.write(" /Encoding /Identity-H /DescendantFonts [")
+    out.write_uint_ascii(ids.cid_id)
+    out.write(" 0 R] /ToUnicode ")
+    out.write_uint_ascii(ids.tounicode_id)
+    out.write(" 0 R >>\nendobj\n")
+
+    // 2. CIDFontType2 object
+    sw.record_offset(offsets, ids.cid_id) !>
+    out.write_uint_ascii(ids.cid_id)
+    out.write(" 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /")
+    out.write(font.name)
+    out.write(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
+    out.write_uint_ascii(ids.desc_id)
+    out.write(" 0 R /DW ")
+    out.write_uint_ascii(font.default_width_1000.to(uint))
+    if font.used_gids.length > 0 {
+        out.write(" /W ")
+        write_cid_widths_array(out, font)
+    }
+    out.write(" /CIDToGIDMap /Identity >>\nendobj\n")
+
+    // 3. FontDescriptor object
+    sw.record_offset(offsets, ids.desc_id) !>
+    out.write_uint_ascii(ids.desc_id)
+    out.write(" 0 obj\n<< /Type /FontDescriptor /FontName /")
+    out.write(font.name)
+    out.write(" /Flags ")
+    out.write_uint_ascii(font.flags)
+    out.write(" /FontBBox [")
+    out.write_int_ascii(font.bbox_xmin.to(int))
+    out.write_byte(' ')
+    out.write_int_ascii(font.bbox_ymin.to(int))
+    out.write_byte(' ')
+    out.write_int_ascii(font.bbox_xmax.to(int))
+    out.write_byte(' ')
+    out.write_int_ascii(font.bbox_ymax.to(int))
+    out.write("] /ItalicAngle ")
+    write_pdf_num(out, font.italic_angle)
+    out.write(" /Ascent ")
+    out.write_int_ascii(font.ascent_1000.to(int))
+    out.write(" /Descent ")
+    out.write_int_ascii(font.descent_1000.to(int))
+    out.write(" /CapHeight ")
+    out.write_int_ascii(font.cap_height_1000.to(int))
+    out.write(" /StemV ")
+    out.write_uint_ascii(font.stem_v)
+    out.write(" /FontFile2 ")
+    out.write_uint_ascii(ids.stream_id)
+    out.write(" 0 R >>\nendobj\n")
+
+    // 4. FontFile2 stream object
+    sw.record_offset(offsets, ids.stream_id) !>
+    out.write_uint_ascii(ids.stream_id)
+    out.write(" 0 obj\n<< /Length1 ")
+    out.write_uint_ascii(font.raw_ttf.length)
+    if use_compress {
+        let compressed = compress.compress(font.raw_ttf, compress.Format.zlib)
+        out.write(" /Filter /FlateDecode /Length ")
+        out.write_uint_ascii(compressed.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(compressed) !>
+    } else {
+        out.write(" /Length ")
+        out.write_uint_ascii(font.raw_ttf.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(font.raw_ttf) !>
+    }
+    out.write("\nendstream\nendobj\n")
+
+    // 5. ToUnicode CMap stream object
+    let cmap = build_tounicode_cmap(font)
+    sw.record_offset(offsets, ids.tounicode_id) !>
+    out.write_uint_ascii(ids.tounicode_id)
+    out.write(" 0 obj\n<< ")
+    if use_compress {
+        let compressed = compress.compress(cmap, compress.Format.zlib)
+        out.write("/Filter /FlateDecode /Length ")
+        out.write_uint_ascii(compressed.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(compressed) !>
+    } else {
+        out.write("/Length ")
+        out.write_uint_ascii(cmap.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(cmap) !>
+    }
+    out.write("\nendstream\nendobj\n")
+    sw.flush() !>
+}
+
+fn build_outline_tree(bookmarks: Array[BookmarkEntry], total_pages: uint, nodes: Array[OutlineNode], first_obj_id: uint) (int, int, uint) {
+    let stack = Array[uint]{}
+    let root_first: int = -1
+    let root_last: int = -1
+    let root_count: uint = 0
+
+    let i: uint = 0
+    while i < bookmarks.length {
+        let bm = bookmarks[i]
+        let pnum = bm.page_num
+        if pnum < 1 : pnum = 1
+        if pnum > total_pages : pnum = total_pages
+        let safe_bm = BookmarkEntry {
+            title: bm.title
+            level: bm.level == 0 ? 1 : bm.level
+            page_num: pnum
+            y: bm.y
+        }
+        nodes.append(OutlineNode {
+            bookmark: safe_bm
+            obj_id: first_obj_id + i
+        })
+
+        while stack.length > 0 && nodes[stack[stack.length - 1]].bookmark.level >= safe_bm.level {
+            stack.pop_last() ! break
+        }
+
+        if stack.length == 0 {
+            if root_first < 0 {
+                root_first = i.to(int)
+            } else {
+                let rl = root_last.to(uint)
+                let prev_node = nodes[rl]
+                prev_node.next = i.to(int)
+                nodes[rl] = prev_node
+
+                let cur_node = nodes[i]
+                cur_node.prev = root_last
+                nodes[i] = cur_node
+            }
+            root_last = i.to(int)
+        } else {
+            let p_idx = stack[stack.length - 1]
+            let p_node = nodes[p_idx]
+            let cur_node = nodes[i]
+            cur_node.parent = p_idx.to(int)
+            if p_node.first < 0 {
+                p_node.first = i.to(int)
+            } else {
+                let pl = p_node.last.to(uint)
+                let prev_sib = nodes[pl]
+                prev_sib.next = i.to(int)
+                nodes[pl] = prev_sib
+                cur_node.prev = p_node.last
+            }
+            p_node.last = i.to(int)
+            nodes[p_idx] = p_node
+            nodes[i] = cur_node
+
+            // Increment visible descendant count for all ancestors
+            each stack as anc_idx {
+                let anc = nodes[anc_idx]
+                anc.count++
+                nodes[anc_idx] = anc
+            }
+        }
+
+        root_count++
+        stack.append(i)
+        i++
+    }
+
+    return (root_first, root_last, root_count)
+}
+
+/// Formats a 20-byte PDF xref entry directly on the stack with zero heap allocations.
+fn write_xref_entry(out: ByteBuffer, offset: uint) {
+    let buf: [u8 x 20] = {
+        '0', '0', '0', '0', '0', '0', '0', '0', '0', '0',
+        ' ', '0', '0', '0', '0', '0', ' ', 'n', ' ', '\n'
+    }
+    let v = offset
+    let pos: uint = 10
+    while pos > 0 {
+        pos--
+        buf[pos] = ('0'.to(uint) + (v % 10)).to(u8)
+        v /= 10
+        if v == 0 : break
+    }
+    out.write(buf)
+}
+
+/// Computes a deterministic 128-bit hex document ID for PDF trailer `/ID [<hex> <hex>]`.
+fn compute_document_id_hex(doc: Document, total_pages: uint, total_objects: uint, xref_offset: uint) String {
+    let h1: u64 = 0xCBF29CE484222325
+    let h2: u64 = 0x84222325CBF29CE4
+    h1 = fnv1a_mix_str(h1, doc.metadata.title)
+    h1 = fnv1a_mix_str(h1, doc.metadata.author)
+    h1 = fnv1a_mix_str(h1, doc.metadata.subject)
+    h1 = fnv1a_mix_str(h1, doc.metadata.creator)
+    h1 = fnv1a_mix_u64(h1, total_pages.to(u64))
+    h1 = fnv1a_mix_u64(h1, total_objects.to(u64))
+    h1 = fnv1a_mix_u64(h1, xref_offset.to(u64))
+
+    h2 = fnv1a_mix_str(h2, doc.metadata.producer)
+    h2 = fnv1a_mix_str(h2, doc.metadata.creation_date)
+    h2 = fnv1a_mix_u64(h2, xref_offset.to(u64) ^ 0x9E3779B97F4A7C15)
+    h2 = fnv1a_mix_u64(h2, doc.images.length.to(u64))
+    h2 = fnv1a_mix_u64(h2, doc.fonts.length.to(u64))
+    h2 = fnv1a_mix_u64(h2, h1)
+
+    let out = ByteBuffer.new(32)
+    write_hex_u64(out, h1)
+    write_hex_u64(out, h2)
     return out.into_string()
 }
 
-fn write_xref_entry(out: ByteBuffer, offset: uint) {
-    let digits = ByteBuffer.new(16)
-    digits.write_uint_ascii(offset)
-    let s = digits.to_string()
-    let pad: uint = s.length < 10 ? 10 - s.length : 0
+fn fnv1a_mix_str(h: u64, s: String) u64 {
+    let acc = h
     let i: uint = 0
-    while i < pad {
-        out.write_byte('0')
+    while i < s.length {
+        acc = (acc ^ s[i].to(u64)) * 0x100000001B3
         i++
     }
-    out.write(s)
-    out.write(" 00000 n \n")
+    return acc ^ 0xFF
 }
 
-fn clone_page_for_render(src: Page) Page {
-    let dst = Page.new(PageSize { width: src.width, height: src.height }, src.number)
-    dst.stream.write(src.stream)
-    let f: uint = 0
-    while f < FONT_COUNT {
-        dst.used_fonts[f] = src.used_fonts[f]
-        f++
+fn fnv1a_mix_u64(h: u64, v: u64) u64 {
+    let acc = h
+    let k: uint = 0
+    while k < 8 {
+        let b = (v >> (k * 8).to(u64)) & 0xFF
+        acc = (acc ^ b) * 0x100000001B3
+        k++
     }
-    each src.used_images as id {
-        dst.used_images.append(id)
+    return acc
+}
+
+fn write_hex_u64(out: ByteBuffer, v: u64) {
+    let hex = "0123456789ABCDEF"
+    let shift: int = 60
+    while shift >= 0 {
+        out.write_byte(hex[((v >> shift.to(u64)) & 0xF).to(uint)])
+        shift -= 4
     }
-    each src.ext_gstates as gs {
-        dst.ext_gstates.append(gs)
-    }
-    return dst
 }
 
 fn render_header_footer(doc: Document, page: Page, page_num: uint, total_pages: uint) {
-    let cw = page.width - doc.margins.left - doc.margins.right
+    let cw = page.width - sanitize_non_neg(doc.margins.left) - sanitize_non_neg(doc.margins.right)
     if cw < 0.0 : cw = 0.0
+    let left = sanitize_non_neg(doc.margins.left)
+    let top = sanitize_non_neg(doc.margins.top)
+    let bottom = sanitize_non_neg(doc.margins.bottom)
 
     let hcb = doc.header
     if isset(hcb) {
         hcb(page, page_num, total_pages)
     } else if doc.header_text.length > 0 {
         let text = expand_page_placeholders(doc.header_text, page_num, total_pages)
-        page.text_aligned(doc.margins.left, doc.margins.top, cw, text, doc.header_footer_style)
+        page.text_aligned(left, top, cw, text, doc.header_footer_style)
     }
 
     let fcb = doc.footer
@@ -427,8 +1079,8 @@ fn render_header_footer(doc: Document, page: Page, page_num: uint, total_pages: 
         fcb(page, page_num, total_pages)
     } else if doc.footer_text.length > 0 {
         let text = expand_page_placeholders(doc.footer_text, page_num, total_pages)
-        let y = page.height - doc.margins.bottom - doc.header_footer_style.size
-        page.text_aligned(doc.margins.left, y, cw, text, doc.header_footer_style)
+        let y = page.height - bottom - sanitize_font_size(doc.header_footer_style.size)
+        page.text_aligned(left, y, cw, text, doc.header_footer_style)
     }
 }
 

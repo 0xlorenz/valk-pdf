@@ -56,6 +56,45 @@ test "Custom header and footer closures receive page number and total pages" {
     assert(bytes.contains("(CUSTOM-FTR-2/2) Tj"))
 }
 
+test "Rich text spans (mixed styles, links, alignment) and bulleted/numbered lists" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(360.0, 260.0)
+        margins: pdf.Margins.uniform(30.0)
+        compress: false
+    })
+
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.plain("Welcome to "),
+        pdf.Span.bold("valk-pdf", 13.0, pdf.Color.blue()),
+        pdf.Span.plain(" — visit "),
+        pdf.Span.link("our website", "https://valk-lang.dev"),
+        pdf.Span.plain(" or "),
+        pdf.Span.italic("read the docs for rich inline styling across multiple wrapped lines.")
+    }, pdf.TextAlign.justify)
+
+    doc.list(Array[String]{
+        "First bulleted item with text that wraps nicely inside the content box.",
+        "Second bulleted item",
+        "Third bulleted item"
+    }, false)
+
+    doc.list(Array[String]{
+        "Step one: configure options",
+        "Step two: generate content across pages",
+        "Step three: stream directly to disk",
+        "Step four: verify structure"
+    }, true)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(valk-pdf) Tj"))
+    assert(bytes.contains("/URI (https://valk-lang.dev)"))
+    assert(bytes.contains("(1.) Tj"))
+    assert(bytes.contains("(4.) Tj"))
+    // Bullet '•' = 0x95 = \225 in WinAnsi
+    assert(bytes.contains("(\\225) Tj"))
+}
+
 test "Table builder with fixed & proportional columns, wrapping, striping, and repeated headers across page breaks" {
     let doc = pdf.Document.new(pdf.DocumentOptions {
         page_size: pdf.PageSize.custom(420.0, 260.0)
@@ -125,4 +164,59 @@ test "Table with repeat_header disabled draws header only once" {
     let second_exists = true
     bytes.index_of("(UNIQUE_HDR) Tj", first + 1) ! { second_exists = false }
     assert(!second_exists)
+}
+
+test "Table bug fixes: fixed width overflow background, oversized single row splitting, border styles, colspan, and edge cases" {
+    // 1. Fixed columns summing to 300pt when content_width is 200pt -> background rect must be 300pt wide!
+    let doc1 = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(260.0, 300.0)
+        margins: pdf.Margins.uniform(30.0)
+        compress: false
+    })
+    pdf.Table.new()
+        .column("A", 150.0)
+        .column("B", 150.0)
+        .header_bg(pdf.Color.blue())
+        .border_style(pdf.TableBorderStyle.horizontal)
+        .styled_row(Array[pdf.Cell]{
+            pdf.Cell.new("Spanned summary row", pdf.TextAlign.center, 2, null, pdf.Color.light_gray())
+        })
+        .row(Array[String]{ "Ragged short row" })
+        .row(Array[String]{ "Extra", "Cells", "Ignored" })
+        .render(doc1)
+
+    // Empty columns table is safely a no-op
+    doc1.table(pdf.TableOptions{})
+
+    let b1 = doc1.to_bytes()
+    verify_pdf_structure(b1)
+    // Header background uses actual summed width 300 (not content_width 200)
+    assert(b1.contains(" 300 "))
+    assert(b1.contains("(Spanned summary row) Tj"))
+    assert(b1.contains("(Ragged short row) Tj"))
+
+    // 2. Single oversized row taller than one page splits cleanly across multiple pages
+    let doc2 = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(300.0, 180.0)
+        margins: pdf.Margins.uniform(25.0)
+        compress: false
+    })
+    let huge_text = ""
+    let k: uint = 1
+    while k <= 30 {
+        huge_text = huge_text + "Line " + k + " of an oversized single table cell.\n"
+        k++
+    }
+    let tbl2 = pdf.Table.new()
+        .column("Notes", 0.0, 1.0)
+        .show_header(false)
+        .border_style(pdf.TableBorderStyle.outer)
+        .row(Array[String]{ huge_text })
+    doc2.table_builder(tbl2)
+
+    assert(doc2.pages.length >= 2)
+    let b2 = doc2.to_bytes()
+    verify_pdf_structure(b2)
+    assert(b2.contains("(Line 1 of an oversized single table cell.) Tj"))
+    assert(b2.contains("(Line 30 of an oversized single table cell.) Tj"))
 }

@@ -31,8 +31,14 @@ jobs:
       - name: Install valk
         run: vman use "$VALK_VERSION"
 
+      - name: Lint sources
+        run: make lint
+
       - name: Run the tests
         run: make test
+
+      - name: Build example
+        run: valk build ./example -o /tmp/valk-pdf-example-check && rm -f /tmp/valk-pdf-example-check
 
       - name: Check that the api docs match the source
         run: |

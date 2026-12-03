@@ -1,6 +1,7 @@
 use pdf
 use valk.compress
 use valk.fs
+use valk.io
 
 // Parses and validates PDF 1.4 header, startxref, xref byte offsets, trailer, and %%EOF.
 fn verify_pdf_structure(data: String) uint {
@@ -44,6 +45,7 @@ fn verify_pdf_structure(data: String) uint {
     let trailer = data.range(entry_pos, sxref_idx - entry_pos)
     assert(trailer.contains("/Size " + size))
     assert(trailer.contains("/Root 1 0 R"))
+    assert(trailer.contains("/ID [<"))
 
     return size
 }
@@ -60,6 +62,26 @@ fn parse_uint_dec(s: String) uint {
     return val
 }
 
+class ChunkedWriter is io.Writer {
+    buf: ByteBuffer (ByteBuffer.new(256))
+    max_chunk: uint (19)
+    calls: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.calls++
+        let n = data.length < this.max_chunk ? data.length : this.max_chunk
+        this.buf.write(data.view(0, n))
+        return n
+    }
+}
+
+class FailingWriter is io.Writer {
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let _ = data
+        throw .write
+    }
+}
+
 test "Minimal and empty document produce valid PDF 1.4 with exact xref offsets" {
     let empty = pdf.Document.new()
     let empty_bytes = empty.to_bytes()
@@ -73,6 +95,9 @@ test "Minimal and empty document produce valid PDF 1.4 with exact xref offsets" 
             author: "Valk"
             subject: "Unit Tests"
             keywords: "pdf, valk"
+            producer: "valk-pdf-test"
+            creation_date: "D:20261203120000Z"
+            mod_date: "D:20261203123000Z"
         }
     })
     let page = doc.add_page()
@@ -85,17 +110,21 @@ test "Minimal and empty document produce valid PDF 1.4 with exact xref offsets" 
     assert(bytes.contains("/Author (Valk)"))
     assert(bytes.contains("/Subject (Unit Tests)"))
     assert(bytes.contains("/Keywords (pdf, valk)"))
+    assert(bytes.contains("/Producer (valk-pdf-test)"))
+    assert(bytes.contains("/CreationDate (D:20261203120000Z)"))
+    assert(bytes.contains("/ModDate (D:20261203123000Z)"))
     assert(bytes.contains("(Hello PDF!) Tj"))
 
     // Calling to_bytes() twice is idempotent
     assert(doc.to_bytes() == bytes)
 }
 
-test "Unicode metadata uses UTF-16BE BOM hex string" {
+test "Unicode metadata uses UTF-16BE BOM hex string including surrogate pairs and malformed UTF-8 safety" {
     let doc = pdf.Document.new(pdf.DocumentOptions {
         metadata: pdf.Metadata {
             title: "Café €100"
             author: "René"
+            subject: "Rocket 🚀"
             creator: ""
         }
     })
@@ -105,14 +134,44 @@ test "Unicode metadata uses UTF-16BE BOM hex string" {
     // Café €100 -> FEFF 0043 0061 0066 00E9 0020 20AC 0031 0030 0030
     assert(bytes.contains("/Title <FEFF00430061006600E9002020AC003100300030>"))
     assert(bytes.contains("/Author <FEFF00520065006E00E9>"))
+    // 🚀 = U+1F680 -> surrogate pair D83D DE80
+    assert(bytes.contains("D83DDE80>"))
+
+    // Malformed UTF-8 bytes (overlong 2-byte, lone continuation, surrogate U+D800, >U+10FFFF) must safely emit FFFD
+    let bad = ByteBuffer.new(16)
+    bad.write_byte(0xC0)
+    bad.write_byte(0xAF) // overlong '/'
+    bad.write_byte(0x80) // lone continuation
+    bad.write_byte(0xED)
+    bad.write_byte(0xA0)
+    bad.write_byte(0x80) // UTF-16 surrogate U+D800
+    bad.write_byte(0xF4)
+    bad.write_byte(0x90)
+    bad.write_byte(0x80)
+    bad.write_byte(0x80) // U+110000 > U+10FFFF
+    let bad_doc = pdf.Document.new(pdf.DocumentOptions {
+        metadata: pdf.Metadata { title: bad.into_string(), creator: "" }
+    })
+    bad_doc.add_page()
+    let bad_bytes = bad_doc.to_bytes()
+    verify_pdf_structure(bad_bytes)
+    assert(bad_bytes.contains("/Title <FEFFFFFD"))
 }
 
-test "Page sizes and orientation helpers" {
+test "Page sizes, orientation helpers, and physical unit conversions" {
+    let a3 = pdf.PageSize.a3()
+    assert(a3.width == 841.89 && a3.height == 1190.55)
+
     let a4 = pdf.PageSize.a4()
     assert(a4.width == 595.28 && a4.height == 841.89)
     let a4_land = a4.landscape()
     assert(a4_land.width == 841.89 && a4_land.height == 595.28)
     assert(a4_land.portrait().width == 595.28)
+
+    let a5 = pdf.PageSize.a5()
+    assert(a5.width == 419.53 && a5.height == 595.28)
+    let a6 = pdf.PageSize.a6()
+    assert(a6.width == 297.64 && a6.height == 419.53)
 
     let letter = pdf.PageSize.letter()
     assert(letter.width == 612.0 && letter.height == 792.0)
@@ -120,18 +179,30 @@ test "Page sizes and orientation helpers" {
     let legal = pdf.PageSize.legal()
     assert(legal.width == 612.0 && legal.height == 1008.0)
 
+    let tabloid = pdf.PageSize.tabloid()
+    assert(tabloid.width == 792.0 && tabloid.height == 1224.0)
+
+    assert(pdf.inch(1.0) == 72.0)
+    assert(pdf.mm(25.4) > 71.99 && pdf.mm(25.4) < 72.01)
+    assert(pdf.cm(2.54) > 71.99 && pdf.cm(2.54) < 72.01)
+
     let custom = pdf.PageSize.custom(300.0, 200.0)
     assert(custom.width == 300.0 && custom.height == 200.0)
     assert(custom.landscape().width == 300.0)
 
+    // Invalid / NaN / negative PageSize is sanitized safely to positive MediaBox
+    let nan = 0.0 / 0.0
     let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
     doc.add_page(pdf.PageSize.letter())
     doc.add_page(pdf.PageSize.a4().landscape())
+    let p_bad = doc.add_page(pdf.PageSize.custom(-100.0, nan))
+    assert(p_bad.width > 0.0 && p_bad.height > 0.0)
+
     let bytes = doc.to_bytes()
     verify_pdf_structure(bytes)
     assert(bytes.contains("/MediaBox [0 0 612 792]"))
     assert(bytes.contains("/MediaBox [0 0 841.89 595.28]"))
-    assert(bytes.contains("/Count 2"))
+    assert(bytes.contains("/Count 3"))
 }
 
 test "FlateDecode compression round-trip on content stream" {
@@ -168,19 +239,90 @@ test "FlateDecode compression round-trip on content stream" {
     assert(uncompressed_pdf.contains(inflated))
 }
 
-test "write_into and write_file output exact PDF bytes" {
+test "True streaming write_into, reusable write_to_buffer, and write_file error handling" {
     let doc = pdf.Document.new()
     doc.heading("Output Check")
-    doc.paragraph("Testing write_into and write_file.")
+    doc.paragraph("Testing streaming write_into, write_to_buffer, and write_file.")
     let expected = doc.to_bytes()
 
-    let buf = ByteBuffer.new()
-    doc.write_into(buf) ! { assert(false) return }
-    assert(buf.to_string() == expected)
+    // Reusable buffer API
+    let reusable = ByteBuffer.new(256)
+    let n1 = doc.write_to_buffer(reusable) ! { assert(false) return }
+    assert(n1 == expected.length)
+    assert(reusable.to_string() == expected)
+    reusable.clear()
+    let n2 = doc.write_to_buffer(reusable) ! { assert(false) return }
+    assert(n2 == expected.length)
+    assert(reusable.to_string() == expected)
 
+    // True streaming into a short-writing io.Writer (multiple write calls)
+    let cw = ChunkedWriter{}
+    doc.write_into(cw) ! { assert(false) return }
+    assert(cw.calls > 10)
+    assert(cw.buf.to_string() == expected)
+
+    // Failing io.Writer surfaces Error.io
+    let fw = FailingWriter{}
+    let io_err_caught = false
+    doc.write_into(fw) ! {
+        assert(match E : bool { .io(_) => true default => false })
+        io_err_caught = true
+    }
+    assert(io_err_caught)
+
+    // write_file success
     let path = "/tmp/valk_pdf_test_output.pdf"
     doc.write_file(path) ! { assert(false) return }
     let on_disk = fs.read(path) ! { assert(false) return }
     fs.delete_file(path) ! {}
     assert(on_disk == expected)
+
+    // write_file invalid path error
+    let file_err_caught = false
+    doc.write_file("/nonexistent_dir_xyz_valk_pdf/out.pdf") ! {
+        assert(match E : bool { .io(_) => true default => false })
+        file_err_caught = true
+    }
+    assert(file_err_caught)
+}
+
+test "Header/footer overlay is idempotent and avoids GS resource collisions" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        compress: false
+        header_height: 20.0
+        footer_height: 20.0
+        footer: fn(p: pdf.Page, num: uint, total: uint) {
+            p.filled_rect(40.0, p.height - 30.0, 100.0, 10.0, pdf.Color.blue(), 0.3)
+            p.text(40.0, p.height - 25.0, "Footer " + num + "/" + total)
+        }
+    })
+    let page = doc.add_page()
+    page.filled_rect(40.0, 40.0, 100.0, 50.0, pdf.Color.red(), 0.5)
+
+    let first = doc.to_bytes()
+    let second = doc.to_bytes()
+    assert(first == second)
+    verify_pdf_structure(first)
+    // Overlay emits dual content streams and non-colliding /GS1 (body 0.5) & /GS2 (footer 0.3)
+    assert(first.contains("/Contents ["))
+    assert(first.contains("/GS1 gs\n"))
+    assert(first.contains("/GS2 gs\n"))
+    assert(first.contains("/ca 0.5 /CA 1"))
+    assert(first.contains("/ca 0.3 /CA 1"))
+}
+
+test "Unreferenced embedded images are skipped during serialization" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let unused = doc.embed_pixels(2, 2, 1, [u8]{ 0, 1, 2, 3 }) ! { assert(false) return }
+    let used = doc.embed_pixels(1, 1, 3, [u8]{ 255, 0, 0 }) ! { assert(false) return }
+    let _ = unused
+    let page = doc.add_page()
+    page.image(used, 10.0, 10.0, 20.0, 20.0)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(!bytes.contains("/Width 2 /Height 2"))
+    assert(bytes.contains("/Width 1 /Height 1"))
+    assert(bytes.contains("/Im2 "))
+    assert(!bytes.contains("/Im1 "))
 }

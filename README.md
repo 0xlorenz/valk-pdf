@@ -1,9 +1,10 @@
 # valk-pdf
 
-Pure-Valk PDF 1.4 generator with zero external dependencies. Supports standard Type1 typography
-with accurate glyph measurement and word wrapping, vector drawing primitives, flowing multi-page
-reports and tables with repeating headers, and JPEG / raw pixel image embedding with FlateDecode
-compression via `valk.compress`.
+Pure-Valk PDF 1.4 generator with zero external dependencies. Supports standard Type1 typography and
+embedded TrueType (`.ttf`) Unicode fonts (`Type0` / `CIDFontType2` + `/ToUnicode`), rich inline
+text, justified layout, hyperlinks and outline bookmarks, 2D graphics transforms and clipping paths,
+flowing multi-page reports, lists, and tables with repeating headers, and JPEG / PNG / raw pixel
+image embedding with FlateDecode compression via `valk.compress`.
 
 Requires Valk 0.9.1 or newer.
 
@@ -21,9 +22,10 @@ use pdf
 fn main() {
     let doc = pdf.Document.new(pdf.DocumentOptions {
         page_size: pdf.PageSize.a4()
-        margins: pdf.Margins.uniform(48.0)
+        margins: pdf.Margins.uniform(pdf.mm(18.0))
         footer_height: 20.0
         footer_text: "Page {page} of {pages}"
+        auto_bookmarks: true
         metadata: pdf.Metadata {
             title: "Invoice #2026-042"
             author: "Acme Studio"
@@ -31,21 +33,26 @@ fn main() {
     })
 
     doc.heading("Invoice #2026-042", 1)
-    doc.paragraph("Thank you for your business — summary of services rendered:")
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.plain("Thank you for your business — visit "),
+        pdf.Span.link("acme.example", "https://acme.example"),
+        pdf.Span.plain(" for full billing details.")
+    })
 
-    let tbl = pdf.Table.new()
+    pdf.Table.new()
         .column("Item", 0.0, 3.0, pdf.TextAlign.left)
         .column("Qty", 50.0, 0.0, pdf.TextAlign.right)
         .column("Total", 80.0, 0.0, pdf.TextAlign.right)
+        .border_style(pdf.TableBorderStyle.horizontal)
         .row(Array[String]{ "Consulting Services", "8 h", "€1,120.00" })
         .row(Array[String]{ "PDF Report Pipeline", "6 h", "€840.00" })
+        .render(doc)
 
-    doc.table(tbl.options)
     doc.write_file("invoice.pdf") ! panic(E.message)
 }
 ```
 
-## Coordinate System
+## Coordinate System & Units
 
 All coordinates on `Page` use a **top-left origin** in PDF points (`1 pt = 1/72 inch`):
 
@@ -53,25 +60,51 @@ All coordinates on `Page` use a **top-left origin** in PDF points (`1 pt = 1/72 
 - `x` increases to the right; `y` increases downward.
 - For `page.text(x, y, ...)` and `page.text_wrapped(x, y, ...)`, `y` is the top edge of the line.
 - Coordinates are automatically converted to PDF's bottom-up space when writing content streams.
+- Unit conversion helpers: `pdf.mm(v)`, `pdf.cm(v)`, `pdf.inch(v)`.
+
+## Simple vs High-Performance APIs
+
+`valk-pdf` provides both ergonomic high-level APIs and safe zero-allocation / streaming counterparts:
+
+| Task | Simple / Ergonomic API | High-Performance / Zero-Copy API |
+|---|---|---|
+| Serialize PDF | `doc.to_bytes()`, `doc.write_file(path)` | `doc.write_into(writer)` (true streaming), `doc.write_to_buffer(buf)` (reusable `ByteBuffer`) |
+| Measure text | `pdf.measure_text(s, font, size)` | `pdf.measure_text_bytes(slice, font, size)` / `font_ref.measure_text_bytes(slice, size)` |
+| WinAnsi encode | `pdf.encode_win_ansi(s)` | `pdf.encode_win_ansi_in(slice, out_buf)` |
+| Word wrap | `pdf.wrap_text(s, width, font, size)` | `pdf.LineWrapper` (0-alloc streaming), `pdf.wrap_text_ranges_in(slice, ..., out)` |
+| Draw text | `page.text(x, y, s, style)` | `page.text_bytes(x, y, slice, style)`, `page.text_aligned_bytes(...)`, `page.text_justified_bytes(...)` |
+| Vector paths | `pdf.Path.new()...` | Reuse one `Path` with `path.clear()`; `rounded_rect`, `circle`, `ellipse` emit directly without allocating |
 
 ## Features
 
-- **Document & Pages**: `PageSize.a4()`, `letter()`, `legal()`, `custom(w, h)`, `.landscape()`,
-  `.portrait()`, margins, metadata (`/Info` with ASCII or UTF-16BE Unicode), headers & footers
-  (placeholder templates or custom closures), and toggleable FlateDecode (`zlib`) compression.
-- **Typography & Layout**: All 14 standard PDF Type1 fonts (`Helvetica`, `Times`, `Courier`
-  families, `Symbol`, `ZapfDingbats`) with Adobe AFM glyph width tables, `measure_text`,
-  `wrap_text`, WinAnsiEncoding UTF-8 mapping (`€`, `é`, `ü`, `ñ`, `—`, `–`, `“`, `”`, `’`, `•`,
-  `©`, `£`, ...), and `left`/`center`/`right` alignment.
-- **Vector Drawing**: `Color.rgb`, `Color.hex`, `Color.gray`, named helpers, `line`, `rect`,
-  `filled_rect`, `stroked_rect`, `rounded_rect`, `circle`, custom `Path` (lines & cubic Beziers),
-  stroke width, dash patterns, and PDF 1.4 `/ExtGState` fill/stroke opacity.
-- **Flow & Tables**: Automatic page-breaking `heading`, `paragraph`, `spacer`, `hr`, `image`, and
-  `table` with fixed or proportional column widths, cell wrapping, column alignment, alternating
-  row striping, borders, and auto-repeating headers on continuation pages.
-- **Image Embedding**: Zero-re-encoding JPEG embedding (`DCTDecode`, parses `SOF0`/`SOF1`/`SOF2`
-  dimensions and color space) and raw 8-bit Grayscale / RGB / RGBA pixel embedding (`FlateDecode`
-  with automatic `/SMask` soft mask for RGBA transparency).
+- **Document & Pages**: `PageSize.a3()`, `a4()`, `a5()`, `a6()`, `letter()`, `legal()`, `tabloid()`,
+  `custom(w, h)`, `.landscape()`, `.portrait()`, margins, metadata (`/Info` with ASCII or UTF-16BE
+  Unicode, `producer`, `creation_date`, `mod_date`), deterministic trailer `/ID`, zero-clone
+  header/footer overlay streams (placeholder templates or custom closures), and toggleable
+  FlateDecode (`zlib`) compression.
+- **Typography & Unicode**: All 14 standard PDF Type1 fonts with Adobe AFM glyph widths (including
+  proportional `Symbol` and `ZapfDingbats` tables), `font_ascent`/`font_descent`/`font_cap_height`,
+  pure-Valk TrueType (`.ttf`) Unicode embedding (`doc.embed_font` / `doc.embed_font_file` emitting
+  `Type0` / `CIDFontType2` / `Identity-H` + `/ToUnicode` CMap with `cmap` Format 4 & 12),
+  `TextAlign.justify` (`Tw` / `TJ`), `opacity`, `underline`, `strikethrough`, `char_spacing` (`Tc`),
+  and inline rich-text `Span`s (`page.rich_text`, `doc.rich_paragraph`).
+- **Navigation**: Clickable URI link annotations (`page.link`), internal page-jump links
+  (`page.page_link`), and hierarchical PDF outlines/bookmarks (`doc.bookmark`, `auto_bookmarks`).
+- **Vector Drawing & Transforms**: `Color.rgb`, `hex`, `hex_str`, `cmyk`, `gray`, named helpers;
+  `line`, `rect`, `filled_rect`, `stroked_rect`, `rounded_rect`, `circle`, `ellipse`, `polygon`,
+  `polyline`, reusable `Path` (`move_to`, `line_to`, `curve_to`, `quad_to`, `arc`, `rect`, `close`,
+  `clear`), even-odd fill (`even_odd: true`), dash patterns, `/ExtGState` opacity, 2D transforms
+  (`save`, `restore`, `translate`, `scale`, `rotate`, `transform`), and clipping (`clip_rect`, `clip_path`).
+- **Flow, Lists & Tables**: Automatic page-breaking `heading`, `paragraph`, `rich_paragraph`, `list`
+  (bulleted & numbered), `spacer`, `hr`, `image`, `image_fit`, and fluent `Table` builder with fixed
+  or proportional column widths, `TableBorderStyle` (`full`/`horizontal`/`outer`/`none`), per-cell
+  `Cell` overrides (`colspan`, `align`, `bg`, `style`), oversized row splitting across pages, and
+  auto-repeating headers.
+- **Image Embedding**: Direct JPEG embedding (`DCTDecode`, parses `SOF0`/`SOF1`/`SOF2` and Adobe
+  APP14 CMYK `/Decode`), pure-Valk PNG embedding (`embed_png` / `embed_png_file` supporting Grayscale,
+  RGB, RGBA, Grayscale+Alpha, Indexed Palette + `tRNS`, all 5 scanline filters, 1/2/4/8/16-bit depths,
+  and Adam7 interlacing with strict CRC32 and zip-bomb limits), and raw 8-bit pixel embedding with
+  automatic `/SMask` transparency and checked dimension/size limits.
 
 ## Development
 

@@ -8,6 +8,12 @@ use valk.io
     + subject: String ("")
     + creator: String ("valk-pdf")
     + keywords: String ("")
+    /// Optional PDF `/Producer` string.
+    + producer: String ("")
+    /// Optional PDF `/CreationDate` string (e.g. `"D:20261120120000Z"`).
+    + creation_date: String ("")
+    /// Optional PDF `/ModDate` string (e.g. `"D:20261120120000Z"`).
+    + mod_date: String ("")
 
     fn is_empty() bool {
         return this.title.length == 0
@@ -15,6 +21,9 @@ use valk.io
             && this.subject.length == 0
             && this.creator.length == 0
             && this.keywords.length == 0
+            && this.producer.length == 0
+            && this.creation_date.length == 0
+            && this.mod_date.length == 0
     }
 }
 
@@ -47,6 +56,15 @@ use valk.io
     + header: ?fn(Page, uint, uint)() (null)
     /// Custom footer render callback invoked per page during serialization: `(page, page_num, total_pages)`.
     + footer: ?fn(Page, uint, uint)() (null)
+    /// When `true`, `Document.heading()` automatically adds entries to the PDF `/Outlines` bookmark tree.
+    + auto_bookmarks: bool (false)
+}
+
+struct BookmarkEntry {
+    title: String
+    level: uint
+    page_num: uint
+    y: float
 }
 
 /// A PDF 1.4 document supporting both direct page drawing and flowing multi-page layout.
@@ -73,6 +91,8 @@ use valk.io
     + header: ?fn(Page, uint, uint)()
     /// Optional custom footer callback `(page, page_num, total_pages)`.
     + footer: ?fn(Page, uint, uint)()
+    /// When `true`, `Document.heading()` automatically registers outline bookmarks.
+    + auto_bookmarks: bool (false)
 
     /// All pages currently in the document.
     ~ pages: Array[Page] (.{})
@@ -80,6 +100,8 @@ use valk.io
     + cursor_y: float (0.0)
 
     images: Array[ImageEntry] (.{})
+    fonts: Array[FontRef] (.{})
+    bookmarks: Array[BookmarkEntry] (.{})
 
     /// Creates a new empty PDF document.
     + static fn new(options: DocumentOptions (DocumentOptions{})) Document {
@@ -88,14 +110,15 @@ use valk.io
             margins: options.margins
             compress: options.compress
             metadata: options.metadata
-            header_height: options.header_height
-            footer_height: options.footer_height
+            header_height: sanitize_non_neg(options.header_height)
+            footer_height: sanitize_non_neg(options.footer_height)
             header_text: options.header_text
             footer_text: options.footer_text
             header_footer_style: options.header_footer_style
             header: options.header
             footer: options.footer
-            cursor_y: options.margins.top + options.header_height
+            auto_bookmarks: options.auto_bookmarks
+            cursor_y: sanitize_non_neg(options.margins.top) + sanitize_non_neg(options.header_height)
         }
     }
 
@@ -118,25 +141,43 @@ use valk.io
 
     /// Left x coordinate of the flow content area.
     + fn content_left() float {
-        return this.margins.left
+        return sanitize_non_neg(this.margins.left)
     }
 
     /// Usable content width of the current page between left and right margins.
     + fn content_width() float {
-        let w = this.pages.length > 0 ? this.pages[this.pages.length - 1].width : this.page_size.width
-        let cw = w - this.margins.left - this.margins.right
+        let w = this.pages.length > 0 ? this.pages[this.pages.length - 1].width : sanitize_page_dim(this.page_size.width, 595.28)
+        let cw = w - sanitize_non_neg(this.margins.left) - sanitize_non_neg(this.margins.right)
         return cw > 0.0 ? cw : 0.0
     }
 
     /// Top y coordinate of the flow content area (below top margin and header).
     + fn content_top() float {
-        return this.margins.top + this.header_height
+        return sanitize_non_neg(this.margins.top) + sanitize_non_neg(this.header_height)
     }
 
     /// Bottom y coordinate of the flow content area (above bottom margin and footer).
     + fn content_bottom() float {
-        let h = this.pages.length > 0 ? this.pages[this.pages.length - 1].height : this.page_size.height
-        return h - this.margins.bottom - this.footer_height
+        let h = this.pages.length > 0 ? this.pages[this.pages.length - 1].height : sanitize_page_dim(this.page_size.height, 841.89)
+        let cb = h - sanitize_non_neg(this.margins.bottom) - sanitize_non_neg(this.footer_height)
+        return cb > 0.0 ? cb : 0.0
+    }
+
+    /// Adds an entry to the PDF document outline (`/Outlines` bookmarks tree).
+    ///
+    /// `level` is 1-based (`1` = top-level chapter, `2` = section, `3` = subsection, ...).
+    /// When `page_num` is `null`, targets the current page and `cursor_y`.
+    + fn bookmark(title: String, level: uint (1), page_num: ?uint (null), y: ?float (null)) {
+        if title.length == 0 : return
+        let lv = level == 0 ? 1 : level
+        let pnum = page_num ?? this.current_page().number
+        let ty = y ?? (isset(page_num) ? 0.0 : this.cursor_y)
+        this.bookmarks.append(BookmarkEntry {
+            title: title
+            level: lv
+            page_num: pnum
+            y: sanitize_non_neg(ty)
+        })
     }
 
     /// Embeds a JPEG image directly via `DCTDecode` without re-encoding.
@@ -149,10 +190,32 @@ use valk.io
             width: info.width
             height: info.height
             channels: info.channels
+            invert_cmyk: info.invert_cmyk
             data: copy_slice_to_string(data)
             alpha: null
         })
         return ImageRef.new(id, info.width, info.height, info.channels)
+    }
+
+    /// Reads a JPEG image from `path` and embeds it via `DCTDecode`.
+    + fn embed_jpeg_file(path: String) ImageRef !Error {
+        let bytes = fs.read(path) ! throw .io("Failed to read JPEG file: " + path)
+        return this.embed_jpeg(bytes) !>
+    }
+
+    /// Decodes and embeds a PNG image (Grayscale, RGB, RGBA, Grayscale+Alpha, Indexed Palette)
+    /// using FlateDecode with automatic `/SMask` transparency.
+    + fn embed_png(data: local &[u8]) ImageRef !Error {
+        let id = this.images.length + 1
+        let entry = parse_png_image_entry(id, data) !>
+        this.images.append(entry)
+        return ImageRef.new(id, entry.width, entry.height, entry.channels)
+    }
+
+    /// Reads a PNG image from `path` and embeds it into the document.
+    + fn embed_png_file(path: String) ImageRef !Error {
+        let bytes = fs.read(path) ! throw .io("Failed to read PNG file: " + path)
+        return this.embed_png(bytes) !>
     }
 
     /// Embeds raw 8-bit pixel bytes (`channels` = `1` Grayscale, `3` RGB, or `4` RGBA with `/SMask`).
@@ -163,20 +226,59 @@ use valk.io
         return ImageRef.new(id, width, height, channels)
     }
 
+    /// Embeds a TrueType (`.ttf`) font for full Unicode rendering (Type0 / CIDFontType2 / Identity-H)
+    /// with `/ToUnicode` CMap support for copy/paste and text search.
+    + fn embed_font(ttf: local &[u8]) FontRef !Error {
+        let id = this.fonts.length + 1
+        let font = parse_truetype_font(id, ttf) !>
+        this.fonts.append(font)
+        return font
+    }
+
+    /// Reads a TrueType (`.ttf`) font file from `path` and embeds it into the document.
+    + fn embed_font_file(path: String) FontRef !Error {
+        let bytes = fs.read(path) ! throw .io("Failed to read TrueType font file: " + path)
+        return this.embed_font(bytes) !>
+    }
+
+    /// Serializes the document directly into a caller-owned reusable `ByteBuffer`.
+    ///
+    /// Appends the complete PDF 1.4 byte stream to `out` and returns the number of bytes written.
+    /// Call `out.clear()` beforehand to reuse the buffer across multiple documents.
+    + fn write_to_buffer(out: ByteBuffer) uint !Error {
+        let start = out.length
+        serialize_document_into(this, out) !>
+        return out.length - start
+    }
+
     /// Serializes the entire document into a PDF 1.4 byte string.
     + fn to_bytes() String {
-        return serialize_document(this)
+        let buf = ByteBuffer.new(4096)
+        serialize_document_into(this, buf) ! { return "" }
+        return buf.into_string()
     }
 
-    /// Serializes and writes the PDF to `path`.
+    /// Streams the serialized PDF directly to `path` using a buffered file writer.
     + fn write_file(path: String) !Error {
-        let bytes = this.to_bytes()
-        fs.write(path, bytes) ! throw .io("Failed to write PDF file: " + path)
+        let file = fs.stream(path, fs.OpenOptions {
+            read: false
+            write: fs.WriteMode.truncate
+            create: true
+        }) ! throw .io("Failed to open PDF file for writing: " + path)
+        let bw = io.BufWriter.new(file, 16384)
+        serialize_document_into(this, bw) ! {
+            file.close() ! {}
+            throw E
+        }
+        bw.flush() ! {
+            file.close() ! {}
+            throw .io("Failed to flush PDF file: " + path)
+        }
+        file.close() ! throw .io("Failed to close PDF file: " + path)
     }
 
-    /// Serializes and writes the PDF into `writer`.
+    /// Streams the serialized PDF directly into `writer` without buffering the whole PDF in memory.
     + fn write_into(writer: io.Writer) !Error {
-        let bytes = this.to_bytes()
-        io.write_all(writer, bytes) ! throw .io("Failed to write PDF to io.Writer")
+        serialize_document_into(this, writer) !>
     }
 }

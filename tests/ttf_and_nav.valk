@@ -1,0 +1,341 @@
+use pdf
+
+// Helper: builds a minimal valid TrueType (.ttf) binary in memory for self-contained testing.
+// Supports both cmap Format 4 (BMP: ASCII + Latin Extended + Cyrillic + Greek + CJK) and
+// cmap Format 12 (full 32-bit Unicode including supplementary plane U+1F600).
+struct CmapTestGroup {
+    start: u32
+    end: u32
+    gid: u32
+}
+
+fn make_minimal_ttf(use_format_12: bool (false)) String {
+    // Glyph table:
+    // GID 0: .notdef (width 500)
+    // GID 1: ' ' (U+0020, width 300)
+    // GID 2: 'A' (U+0041, width 700)
+    // GID 3: 'B' (U+0042, width 650)
+    // GID 4: 'П' (U+041F Cyrillic, width 720)
+    // GID 5: 'Ω' (U+03A9 Greek, width 760)
+    // GID 6: '日' (U+65E5 CJK, width 1000)
+    // GID 7: '😀' (U+1F600 Emoji, width 1000 — Format 12 only)
+    let num_glyphs: u16 = 8
+
+    // 'head' (54 bytes)
+    let head = ByteBuffer.new(54)
+    head.write_u32_be(0x00010000) // version
+    head.write_u32_be(0x00010000) // fontRevision
+    head.write_u32_be(0)          // checkSumAdjustment
+    head.write_u32_be(0x5F0F3CF5) // magicNumber
+    head.write_u16_be(0)          // flags
+    head.write_u16_be(1000)       // unitsPerEm
+    head.write_u64_be(0)          // created
+    head.write_u64_be(0)          // modified
+    head.write_u16_be(0)          // xMin
+    head.write_u16_be(0xFF38)     // yMin = -200
+    head.write_u16_be(1000)       // xMax
+    head.write_u16_be(800)        // yMax
+    head.write_u16_be(0)          // macStyle
+    head.write_u16_be(8)          // lowestRecPPEM
+    head.write_u16_be(2)          // fontDirectionHint
+    head.write_u16_be(0)          // indexToLocFormat
+    head.write_u16_be(0)          // glyphDataFormat
+
+    // 'hhea' (36 bytes)
+    let hhea = ByteBuffer.new(36)
+    hhea.write_u32_be(0x00010000)
+    hhea.write_u16_be(800)        // ascender
+    hhea.write_u16_be(0xFF38)     // descender = -200
+    hhea.write_u16_be(0)          // lineGap
+    hhea.write_u16_be(1000)       // advanceWidthMax
+    hhea.fill(0, 22)
+    hhea.write_u16_be(num_glyphs) // numberOfHMetrics
+
+    // 'maxp' (6 bytes)
+    let maxp = ByteBuffer.new(6)
+    maxp.write_u32_be(0x00005000)
+    maxp.write_u16_be(num_glyphs)
+
+    // 'hmtx' (num_glyphs * 4 bytes)
+    let widths = Array[u16]{ 500, 300, 700, 650, 720, 760, 1000, 1000 }
+    let hmtx = ByteBuffer.new(32)
+    each widths as w {
+        hmtx.write_u16_be(w)
+        hmtx.write_u16_be(0) // lsb
+    }
+
+    // 'post' (16 bytes)
+    let post = ByteBuffer.new(16)
+    post.write_u32_be(0x00030000)
+    post.write_u32_be(0) // italicAngle 0
+    post.write_u16_be(0)
+    post.write_u16_be(0)
+    post.write_u32_be(0) // isFixedPitch = 0
+
+    // 'name' with Mac Roman PostScript name (nameID = 6): "ValkTestTTF"
+    let ps_name = "ValkTestTTF"
+    let name_tbl = ByteBuffer.new(32)
+    name_tbl.write_u16_be(0) // format
+    name_tbl.write_u16_be(1) // count
+    name_tbl.write_u16_be(18) // stringOffset (6 + 12)
+    // NameRecord
+    name_tbl.write_u16_be(1) // platformID = Mac
+    name_tbl.write_u16_be(0) // encodingID
+    name_tbl.write_u16_be(0) // languageID
+    name_tbl.write_u16_be(6) // nameID = PostScript name
+    name_tbl.write_u16_be(ps_name.length.to(u16))
+    name_tbl.write_u16_be(0) // offset
+    name_tbl.write(ps_name)
+
+    // 'cmap'
+    let cmap = ByteBuffer.new(160)
+    cmap.write_u16_be(0) // version
+    cmap.write_u16_be(1) // numTables
+    if use_format_12 {
+        cmap.write_u16_be(3)  // platform Windows
+        cmap.write_u16_be(10) // encoding UCS-4
+        cmap.write_u32_be(12) // subtable offset
+        // Format 12 subtable: 6 groups sorted by startCharCode
+        let groups = Array[CmapTestGroup]{
+            CmapTestGroup { start: 0x0020, end: 0x0020, gid: 1 },
+            CmapTestGroup { start: 0x0041, end: 0x0042, gid: 2 },
+            CmapTestGroup { start: 0x03A9, end: 0x03A9, gid: 5 },
+            CmapTestGroup { start: 0x041F, end: 0x041F, gid: 4 },
+            CmapTestGroup { start: 0x65E5, end: 0x65E5, gid: 6 },
+            CmapTestGroup { start: 0x1F600, end: 0x1F600, gid: 7 }
+        }
+        cmap.write_u16_be(12) // format
+        cmap.write_u16_be(0)  // reserved
+        cmap.write_u32_be((16 + groups.length * 12).to(u32))
+        cmap.write_u32_be(0)  // language
+        cmap.write_u32_be(groups.length.to(u32))
+        each groups as g {
+            cmap.write_u32_be(g.start)
+            cmap.write_u32_be(g.end)
+            cmap.write_u32_be(g.gid)
+        }
+    } else {
+        cmap.write_u16_be(3)  // platform Windows
+        cmap.write_u16_be(1)  // encoding Unicode BMP
+        cmap.write_u32_be(12) // subtable offset
+        // Format 4: 6 segments sorted by endCode (incl. 0xFFFF sentinel)
+        let starts = Array[u16]{ 0x0020, 0x0041, 0x03A9, 0x041F, 0x65E5, 0xFFFF }
+        let ends   = Array[u16]{ 0x0020, 0x0042, 0x03A9, 0x041F, 0x65E5, 0xFFFF }
+        // idDelta = (gid - startCode) mod 65536
+        let deltas = Array[u16]{
+            ((1 - 0x0020) & 0xFFFF).to(u16),
+            ((2 - 0x0041) & 0xFFFF).to(u16),
+            ((5 - 0x03A9) & 0xFFFF).to(u16),
+            ((4 - 0x041F) & 0xFFFF).to(u16),
+            ((6 - 0x65E5) & 0xFFFF).to(u16),
+            1
+        }
+        let seg_count = starts.length.to(u16)
+        let sub_len = (16 + seg_count.to(uint) * 8).to(u16)
+        cmap.write_u16_be(4)
+        cmap.write_u16_be(sub_len)
+        cmap.write_u16_be(0) // language
+        cmap.write_u16_be(seg_count * 2)
+        cmap.write_u16_be(8) // searchRange
+        cmap.write_u16_be(2) // entrySelector
+        cmap.write_u16_be(4) // rangeShift
+        each ends as v { cmap.write_u16_be(v) }
+        cmap.write_u16_be(0) // reservedPad
+        each starts as v { cmap.write_u16_be(v) }
+        each deltas as v { cmap.write_u16_be(v) }
+        let r: uint = 0
+        while r < seg_count.to(uint) {
+            cmap.write_u16_be(0) // idRangeOffset = 0
+            r++
+        }
+    }
+
+    // Assemble SFNT container with 7 tables
+    let tags = Array[String]{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
+    let bodies = Array[String]{
+        cmap.into_string(),
+        head.into_string(),
+        hhea.into_string(),
+        hmtx.into_string(),
+        maxp.into_string(),
+        name_tbl.into_string(),
+        post.into_string()
+    }
+
+    let out = ByteBuffer.new(512)
+    let n = tags.length
+    out.write_u32_be(0x00010000)
+    out.write_u16_be(n.to(u16))
+    out.write_u16_be(64)
+    out.write_u16_be(2)
+    out.write_u16_be(48)
+
+    let data_offset: uint = 12 + n * 16
+    let i: uint = 0
+    while i < n {
+        out.write(tags[i])
+        out.write_u32_be(0) // checksum
+        out.write_u32_be(data_offset.to(u32))
+        out.write_u32_be(bodies[i].length.to(u32))
+        let padded = (bodies[i].length + 3) & ~3
+        data_offset += padded
+        i++
+    }
+    i = 0
+    while i < n {
+        out.write(bodies[i])
+        let rem = bodies[i].length % 4
+        if rem > 0 {
+            out.fill(0, 4 - rem)
+        }
+        i++
+    }
+    return out.into_string()
+}
+
+test "TrueType (.ttf) Unicode embedding with cmap Format 4, Type0/CIDFontType2, /W, and /ToUnicode" {
+    let ttf_bytes = make_minimal_ttf(false)
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let font = doc.embed_font(ttf_bytes) ! { assert(false) return }
+
+    assert(font.name == "ValkTestTTF")
+    assert(font.resource_name() == "CF1")
+    assert(font.units_per_em == 1000)
+    assert(font.glyph_id('A'.to(u32)) == 2)
+    assert(font.glyph_id(0x041F) == 4) // 'П'
+    assert(font.glyph_id(0x03A9) == 5) // 'Ω'
+    assert(font.glyph_id(0x65E5) == 6) // '日'
+    assert(font.glyph_width(2) == 700)
+    assert(font.glyph_width(6) == 1000)
+
+    // Measure "AB ПΩ日" at 10pt: 700 + 650 + 300 + 720 + 760 + 1000 = 4130 -> 41.3pt
+    let measured = font.measure_text("AB ПΩ日", 10.0)
+    assert(measured > 41.29 && measured < 41.31)
+    assert(font.measure_text_bytes("AB ПΩ日", 10.0) == measured)
+
+    let style = pdf.TextStyle {
+        custom_font: font
+        size: 12.0
+        align: pdf.TextAlign.justify
+    }
+    let page = doc.add_page()
+    page.text(50.0, 50.0, "AB ПΩ日", style)
+    // Justified line with Type0 uses TJ array
+    page.text_justified(50.0, 80.0, 200.0, "A B", style)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("/Subtype /Type0 /BaseFont /ValkTestTTF /Encoding /Identity-H"))
+    assert(bytes.contains("/Subtype /CIDFontType2 /BaseFont /ValkTestTTF"))
+    assert(bytes.contains("/CIDToGIDMap /Identity"))
+    assert(bytes.contains("/FontFile2 "))
+    assert(bytes.contains("/ToUnicode "))
+    assert(bytes.contains("/CF1 "))
+    // Hex-encoded GIDs for "AB ПΩ日": 0002 0003 0001 0004 0005 0006
+    assert(bytes.contains("<000200030001000400050006> Tj"))
+    // Type0 justified text emits TJ array
+    assert(bytes.contains("] TJ\n"))
+    // ToUnicode CMap maps GIDs back to Cyrillic, Greek, and CJK codepoints
+    assert(bytes.contains("<0004> <041F>"))
+    assert(bytes.contains("<0005> <03A9>"))
+    assert(bytes.contains("<0006> <65E5>"))
+    // Compact /W array contains glyph widths
+    assert(bytes.contains("/W [1 [300 700 650 720 760 1000]]"))
+}
+
+test "TrueType (.ttf) cmap Format 12 supports supplementary-plane Unicode (UTF-16BE surrogate in ToUnicode)" {
+    let ttf_bytes = make_minimal_ttf(true)
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let font = doc.embed_font(ttf_bytes) ! { assert(false) return }
+
+    assert(font.glyph_id(0x1F600) == 7)
+    let page = doc.add_page()
+    page.text(40.0, 40.0, "A😀", pdf.TextStyle { custom_font: font, size: 14.0 })
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("<00020007> Tj"))
+    // U+1F600 -> UTF-16BE surrogate pair D83D DE00
+    assert(bytes.contains("<0007> <D83DDE00>"))
+}
+
+test "Invalid TrueType fonts and missing font files are rejected safely" {
+    let doc = pdf.Document.new()
+
+    // Too small
+    let e1 = false
+    doc.embed_font("tiny") ! {
+        assert(match E : bool { .invalid_argument(_) => true default => false })
+        e1 = true
+    }
+    assert(e1)
+
+    // OpenType CFF ('OTTO') rejected cleanly
+    let otto = ByteBuffer.new(16)
+    otto.write("OTTO")
+    otto.fill(0, 12)
+    let e2 = false
+    doc.embed_font(otto) ! {
+        assert(match E : bool { .invalid_argument(_) => true default => false })
+        e2 = true
+    }
+    assert(e2)
+
+    // Truncated table directory
+    let trunc = ByteBuffer.new(16)
+    trunc.write_u32_be(0x00010000)
+    trunc.write_u16_be(20) // claims 20 tables
+    trunc.fill(0, 10)
+    let e3 = false
+    doc.embed_font(trunc) ! { e3 = true }
+    assert(e3)
+
+    // Missing font file
+    let e4 = false
+    doc.embed_font_file("/nonexistent_xyz_valk_pdf/missing.ttf") ! {
+        assert(match E : bool { .io(_) => true default => false })
+        e4 = true
+    }
+    assert(e4)
+}
+
+test "Hyperlinks, internal page links, and hierarchical PDF bookmarks/outlines" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        compress: false
+        auto_bookmarks: true
+    })
+
+    doc.heading("Chapter 1", 1)
+    let p1 = doc.current_page()
+    p1.link(50.0, 100.0, 120.0, 16.0, "https://example.com/docs?a=1")
+    p1.page_link(50.0, 130.0, 120.0, 16.0, 2, 40.0)
+    // Out-of-range page link target is safely skipped so PDF remains valid
+    p1.page_link(50.0, 160.0, 120.0, 16.0, 99, 0.0)
+
+    doc.heading("Section 1.1", 2)
+    doc.heading("Subsection 1.1.1", 3)
+
+    doc.page_break()
+    doc.heading("Chapter 2", 1)
+    doc.bookmark("Manual Bookmark — Café", 2)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    // Link annotations
+    assert(bytes.contains("/Subtype /Link"))
+    assert(bytes.contains("/S /URI /URI (https://example.com/docs?a=1)"))
+    assert(bytes.contains("/Annots ["))
+    // Outlines tree in Catalog & hierarchy links
+    assert(bytes.contains("/Outlines "))
+    assert(bytes.contains("/Type /Outlines /First "))
+    assert(bytes.contains("/Title (Chapter 1)"))
+    assert(bytes.contains("/Title (Section 1.1)"))
+    assert(bytes.contains("/Title (Subsection 1.1.1)"))
+    assert(bytes.contains("/Title (Chapter 2)"))
+    assert(bytes.contains("/First "))
+    assert(bytes.contains("/Next "))
+    assert(bytes.contains("/Prev "))
+    assert(bytes.contains("/Parent "))
+    assert(bytes.contains("/Count 5"))
+}

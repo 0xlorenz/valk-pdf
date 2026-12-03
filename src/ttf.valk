@@ -1,0 +1,721 @@
+value MAX_FONT_BYTES (32 * 1024 * 1024)
+value MAX_TTF_TABLES (256)
+value MAX_CMAP_GROUPS (1000000)
+
+struct CmapGroup {
+    start_char: u32
+    end_char: u32
+    start_gid: u32
+}
+
+struct Cmap4Segment {
+    start_code: u16
+    end_code: u16
+    id_delta: i32
+    id_range_offset: u16
+    range_offset_pos: uint
+}
+
+/// A handle to a TrueType (`.ttf`) Unicode font embedded in a `Document`.
+///
+/// Assign this to `TextStyle.custom_font` to render full Unicode text (Latin Extended,
+/// Cyrillic, Greek, CJK, symbols, etc.) with accurate glyph metrics and searchable/copyable
+/// `/ToUnicode` text extraction.
++ class FontRef {
+    /// 1-based custom font resource identifier (`CF1`, `CF2`, ...).
+    ~ id: uint
+    /// Sanitized PostScript font name used in PDF `/BaseFont`.
+    ~ name: String
+    /// Font design units per em (`head.unitsPerEm`).
+    ~ units_per_em: u16
+    /// Normalized typographic ascent (`ascender / units_per_em`, positive).
+    ~ ascent: float
+    /// Normalized typographic descent (`descender / units_per_em`, typically negative).
+    ~ descent: float
+    /// Normalized cap height (`cap_height / units_per_em`, positive).
+    ~ cap_height: float
+    /// Total number of glyphs in the font (`maxp.numGlyphs`).
+    ~ num_glyphs: u16
+
+    // Internal font metrics & tables
+    bbox_xmin: i32
+    bbox_ymin: i32
+    bbox_xmax: i32
+    bbox_ymax: i32
+    ascent_1000: i32
+    descent_1000: i32
+    cap_height_1000: i32
+    italic_angle: float
+    flags: uint
+    stem_v: uint
+    default_width_1000: u16
+
+    raw_ttf: String
+    widths_1000: Array[u16]
+    cmap_format: u16
+    cmap_groups: Array[CmapGroup]
+    cmap4_segments: Array[Cmap4Segment]
+    used_gids: HashMap[u16, u32]
+
+    /// Returns the PDF font resource name (e.g. `"CF1"`).
+    + fn resource_name() String {
+        return "CF" + this.id
+    }
+
+    /// Returns the typographic ascent in points at `size`.
+    + fn ascent_at(size: float) float {
+        let s = sanitize_font_size(size)
+        return s > 0.0 ? this.ascent * s : 0.0
+    }
+
+    /// Returns the typographic descent in points at `size` (typically negative).
+    + fn descent_at(size: float) float {
+        let s = sanitize_font_size(size)
+        return s > 0.0 ? this.descent * s : 0.0
+    }
+
+    /// Returns the cap height in points at `size`.
+    + fn cap_height_at(size: float) float {
+        let s = sanitize_font_size(size)
+        return s > 0.0 ? this.cap_height * s : 0.0
+    }
+
+    /// Looks up the glyph ID (GID) for a Unicode scalar value `codepoint`.
+    ///
+    /// Returns `0` (`.notdef`) if the font does not contain a glyph for `codepoint`.
+    + fn glyph_id(codepoint: u32) u16 {
+        let gid: u32 = 0
+        if this.cmap_format == 12 || this.cmap_format == 6 || this.cmap_format == 0 {
+            gid = lookup_cmap_groups(this.cmap_groups, codepoint)
+        } else if this.cmap_format == 4 {
+            if codepoint <= 0xFFFF {
+                gid = lookup_cmap4(this.cmap4_segments, this.raw_ttf, codepoint.to(u16))
+            }
+        }
+        if gid >= this.num_glyphs.to(u32) {
+            return 0
+        }
+        return gid.to(u16)
+    }
+
+    /// Returns the advance width of `gid` in 1/1000 em units.
+    + fn glyph_width(gid: u16) u16 {
+        if this.widths_1000.length == 0 : return this.default_width_1000
+        let idx = gid.to(uint)
+        if idx < this.widths_1000.length {
+            return this.widths_1000[idx]
+        }
+        return this.widths_1000[this.widths_1000.length - 1]
+    }
+
+    /// Measures the rendered width of UTF-8 `text` bytes in points at `size` with zero allocations.
+    + fn measure_text_bytes(text: local &[u8], size: float) float {
+        return this.measure_text_bytes_spaced(text, size, 0.0)
+    }
+
+    /// Measures the rendered width of `text` in points at `size`.
+    + fn measure_text(text: String, size: float) float {
+        return this.measure_text_bytes(text, size)
+    }
+
+    fn measure_text_bytes_spaced(text: local &[u8], size: float, char_spacing: float) float {
+        let s = sanitize_font_size(size)
+        if text.length == 0 || s <= 0.0 : return 0.0
+        let cs = (char_spacing == char_spacing && char_spacing > -1e4 && char_spacing < 1e4) ? char_spacing : 0.0
+        let space_w = this.glyph_width(this.glyph_id(' '.to(u32))).to(uint)
+        let total: uint = 0
+        let glyph_count: uint = 0
+        let len = text.length
+        let i: uint = 0
+        while i < len {
+            let b0 = text[i]
+            if b0 == '\t' {
+                total += space_w * TAB_SPACES
+                glyph_count += TAB_SPACES
+                i++
+                continue
+            }
+            let cp, step = decode_utf8_at(text, i)
+            let gid = this.glyph_id(cp)
+            total += this.glyph_width(gid).to(uint)
+            glyph_count++
+            i += step
+        }
+        let width = total.to(float) * s / 1000.0
+        if cs != 0.0 && glyph_count > 1 {
+            width += cs * (glyph_count - 1).to(float)
+        }
+        return width > 0.0 ? width : 0.0
+    }
+
+    fn record_glyph(gid: u16, cp: u32) {
+        if !this.used_gids.has(gid) {
+            this.used_gids[gid] = cp
+        }
+    }
+
+    /// Writes UTF-8 `text` as a PDF hex string `<HHHH...>` of 16-bit big-endian glyph IDs
+    /// for Identity-H Type0 fonts, recording each used glyph for `/W` and `/ToUnicode`.
+    fn write_pdf_hex_string(out: ByteBuffer, text: local &[u8]) {
+        out.write_byte('<')
+        let space_gid = this.glyph_id(' '.to(u32))
+        let len = text.length
+        let i: uint = 0
+        while i < len {
+            let b0 = text[i]
+            if b0 == '\t' {
+                this.record_glyph(space_gid, ' '.to(u32))
+                let t: uint = 0
+                while t < TAB_SPACES {
+                    write_hex_u16(out, space_gid)
+                    t++
+                }
+                i++
+                continue
+            }
+            let cp, step = decode_utf8_at(text, i)
+            let gid = this.glyph_id(cp)
+            this.record_glyph(gid, cp)
+            write_hex_u16(out, gid)
+            i += step
+        }
+        out.write_byte('>')
+    }
+}
+
+fn read_u16_be(data: local &[u8], off: uint) u16 {
+    return (data[off].to(u16) << 8) | data[off + 1].to(u16)
+}
+
+fn read_i16_be(data: local &[u8], off: uint) i16 {
+    return read_u16_be(data, off).to(i16)
+}
+
+fn read_u32_be(data: local &[u8], off: uint) u32 {
+    return (data[off].to(u32) << 24)
+        | (data[off + 1].to(u32) << 16)
+        | (data[off + 2].to(u32) << 8)
+        | data[off + 3].to(u32)
+}
+
+fn read_i32_be(data: local &[u8], off: uint) i32 {
+    return read_u32_be(data, off).to(i32)
+}
+
+fn scale_font_unit_i32(val: i32, upem: u16) i32 {
+    let scaled = val.to(float) * 1000.0 / upem.to(float)
+    if scaled >= 0.0 : return (scaled + 0.5).to(i32)
+    return (scaled - 0.5).to(i32)
+}
+
+fn scale_font_unit_u16(val: u16, upem: u16) u16 {
+    let scaled = (val.to(uint) * 1000 + upem.to(uint) / 2) / upem.to(uint)
+    if scaled > 65535 : return 65535
+    return scaled.to(u16)
+}
+
+struct TtfTableRef {
+    offset: uint (0)
+    length: uint (0)
+    found: bool (false)
+}
+
+fn parse_truetype_font(id: uint, data: local &[u8]) FontRef !Error {
+    let len = data.length
+    if len < 12 {
+        throw .invalid_argument("Invalid TrueType font: file too small")
+    }
+    if len > MAX_FONT_BYTES {
+        throw .invalid_argument("TrueType font exceeds maximum allowed size (32 MiB)")
+    }
+
+    let sfnt = read_u32_be(data, 0)
+    if sfnt == 0x4F54544F {
+        throw .invalid_argument("Unsupported OpenType CFF (.otf) font; supply a TrueType (.ttf) font")
+    }
+    if sfnt != 0x00010000 && sfnt != 0x74727565 {
+        throw .invalid_argument("Invalid TrueType font signature (expected 0x00010000 or 'true')")
+    }
+
+    let num_tables = read_u16_be(data, 4).to(uint)
+    if num_tables == 0 || num_tables > MAX_TTF_TABLES {
+        throw .invalid_argument("Invalid TrueType table count")
+    }
+    let dir_end = 12 + num_tables * 16
+    if dir_end > len {
+        throw .invalid_argument("Truncated TrueType table directory")
+    }
+
+    let t_head = TtfTableRef{}
+    let t_hhea = TtfTableRef{}
+    let t_maxp = TtfTableRef{}
+    let t_hmtx = TtfTableRef{}
+    let t_cmap = TtfTableRef{}
+    let t_os2 = TtfTableRef{}
+    let t_post = TtfTableRef{}
+    let t_name = TtfTableRef{}
+
+    let ti: uint = 0
+    while ti < num_tables {
+        let rec = 12 + ti * 16
+        let tag = read_u32_be(data, rec)
+        let tbl_off = read_u32_be(data, rec + 8).to(uint)
+        let tbl_len = read_u32_be(data, rec + 12).to(uint)
+        if tbl_off > len || tbl_len > len - tbl_off {
+            throw .invalid_argument("TrueType table extends past end of file")
+        }
+        let tref = TtfTableRef { offset: tbl_off, length: tbl_len, found: true }
+        if tag == 0x68656164 : t_head = tref        // 'head'
+        else if tag == 0x68686561 : t_hhea = tref   // 'hhea'
+        else if tag == 0x6D617870 : t_maxp = tref   // 'maxp'
+        else if tag == 0x686D7478 : t_hmtx = tref   // 'hmtx'
+        else if tag == 0x636D6170 : t_cmap = tref   // 'cmap'
+        else if tag == 0x4F532F32 : t_os2 = tref    // 'OS/2'
+        else if tag == 0x706F7374 : t_post = tref   // 'post'
+        else if tag == 0x6E616D65 : t_name = tref   // 'name'
+        ti++
+    }
+
+    if !t_head.found || t_head.length < 54 {
+        throw .invalid_argument("TrueType font missing valid 'head' table")
+    }
+    if !t_hhea.found || t_hhea.length < 36 {
+        throw .invalid_argument("TrueType font missing valid 'hhea' table")
+    }
+    if !t_maxp.found || t_maxp.length < 6 {
+        throw .invalid_argument("TrueType font missing valid 'maxp' table")
+    }
+    if !t_hmtx.found {
+        throw .invalid_argument("TrueType font missing 'hmtx' table")
+    }
+    if !t_cmap.found || t_cmap.length < 4 {
+        throw .invalid_argument("TrueType font missing valid 'cmap' table")
+    }
+
+    // Parse 'head'
+    let upem = read_u16_be(data, t_head.offset + 18)
+    if upem < 16 || upem > 16384 {
+        throw .invalid_argument("Invalid TrueType unitsPerEm")
+    }
+    let xmin = read_i16_be(data, t_head.offset + 36).to(i32)
+    let ymin = read_i16_be(data, t_head.offset + 38).to(i32)
+    let xmax = read_i16_be(data, t_head.offset + 40).to(i32)
+    let ymax = read_i16_be(data, t_head.offset + 42).to(i32)
+    let mac_style = read_u16_be(data, t_head.offset + 44)
+
+    // Parse 'maxp'
+    let num_glyphs = read_u16_be(data, t_maxp.offset + 4)
+    if num_glyphs == 0 {
+        throw .invalid_argument("TrueType font has zero glyphs")
+    }
+
+    // Parse 'hhea'
+    let ascender = read_i16_be(data, t_hhea.offset + 4).to(i32)
+    let descender = read_i16_be(data, t_hhea.offset + 6).to(i32)
+    let num_hmetrics = read_u16_be(data, t_hhea.offset + 34).to(uint)
+    if num_hmetrics == 0 || num_hmetrics > num_glyphs.to(uint) {
+        throw .invalid_argument("Invalid TrueType numberOfHMetrics")
+    }
+    if t_hmtx.length < num_hmetrics * 4 {
+        throw .invalid_argument("Truncated TrueType 'hmtx' table")
+    }
+
+    // Parse 'hmtx'
+    let widths_1000 = Array[u16]{}
+    let hi: uint = 0
+    while hi < num_hmetrics {
+        let aw = read_u16_be(data, t_hmtx.offset + hi * 4)
+        widths_1000.append(scale_font_unit_u16(aw, upem))
+        hi++
+    }
+    let default_w = widths_1000.length > 0 ? widths_1000[0] : 500
+
+    // Parse optional 'OS/2'
+    let cap_height: i32 = (ascender * 7) / 10
+    let weight_class: u16 = (mac_style & 1) != 0 ? 700 : 400
+    if t_os2.found && t_os2.length >= 78 {
+        weight_class = read_u16_be(data, t_os2.offset + 4)
+        let os2_ver = read_u16_be(data, t_os2.offset)
+        let typo_asc = read_i16_be(data, t_os2.offset + 68).to(i32)
+        let typo_desc = read_i16_be(data, t_os2.offset + 70).to(i32)
+        if ascender == 0 && typo_asc > 0 : ascender = typo_asc
+        if descender == 0 && typo_desc < 0 : descender = typo_desc
+        if os2_ver >= 2 && t_os2.length >= 90 {
+            let ch = read_i16_be(data, t_os2.offset + 88).to(i32)
+            if ch > 0 : cap_height = ch
+        }
+    }
+    if cap_height <= 0 : cap_height = ascender > 0 ? ascender : upem.to(i32)
+
+    // Parse optional 'post'
+    let italic_angle: float = 0.0
+    let fixed_pitch = false
+    if t_post.found && t_post.length >= 16 {
+        let fixed_angle = read_i32_be(data, t_post.offset + 4)
+        italic_angle = fixed_angle.to(float) / 65536.0
+        fixed_pitch = read_u32_be(data, t_post.offset + 12) != 0
+    }
+
+    // PDF FontDescriptor Flags: Symbolic (4) + optional FixedPitch (1) + Italic (64)
+    let flags: uint = 4
+    if fixed_pitch : flags = flags | 1
+    if italic_angle != 0.0 || (mac_style & 2) != 0 : flags = flags | 64
+    let stem_v: uint = weight_class >= 700 ? 140 : 80
+
+    // Parse optional 'name' (PostScript name, nameID == 6)
+    let ps_name = t_name.found ? extract_ttf_ps_name(data, t_name.offset, t_name.length) : ""
+    if ps_name.length == 0 {
+        ps_name = "EmbeddedTTF" + id
+    }
+
+    // Parse 'cmap'
+    let cmap_fmt, cmap_groups, cmap4_segs = parse_ttf_cmap(data, t_cmap.offset, t_cmap.length) !>
+
+    let asc_1000 = scale_font_unit_i32(ascender, upem)
+    let desc_1000 = scale_font_unit_i32(descender, upem)
+    let cap_1000 = scale_font_unit_i32(cap_height, upem)
+    let asc_norm = ascender > 0 ? ascender.to(float) / upem.to(float) : 0.75
+    let desc_norm = descender.to(float) / upem.to(float)
+    let cap_norm = cap_height > 0 ? cap_height.to(float) / upem.to(float) : asc_norm
+
+    return FontRef {
+        id: id
+        name: ps_name
+        units_per_em: upem
+        ascent: asc_norm
+        descent: desc_norm
+        cap_height: cap_norm
+        num_glyphs: num_glyphs
+        bbox_xmin: scale_font_unit_i32(xmin, upem)
+        bbox_ymin: scale_font_unit_i32(ymin, upem)
+        bbox_xmax: scale_font_unit_i32(xmax, upem)
+        bbox_ymax: scale_font_unit_i32(ymax, upem)
+        ascent_1000: asc_1000
+        descent_1000: desc_1000
+        cap_height_1000: cap_1000
+        italic_angle: italic_angle
+        flags: flags
+        stem_v: stem_v
+        default_width_1000: default_w
+        raw_ttf: copy_slice_to_string(data)
+        widths_1000: widths_1000
+        cmap_format: cmap_fmt
+        cmap_groups: cmap_groups
+        cmap4_segments: cmap4_segs
+        used_gids: HashMap[u16, u32]{}
+    }
+}
+
+fn extract_ttf_ps_name(data: local &[u8], off: uint, length: uint) String {
+    if length < 6 : return ""
+    let count = read_u16_be(data, off + 2).to(uint)
+    let str_offset = read_u16_be(data, off + 4).to(uint)
+    if 6 + count * 12 > length || str_offset > length : return ""
+
+    let best_win_off: uint = 0
+    let best_win_len: uint = 0
+    let best_mac_off: uint = 0
+    let best_mac_len: uint = 0
+
+    let i: uint = 0
+    while i < count {
+        let rec = off + 6 + i * 12
+        let platform = read_u16_be(data, rec)
+        let name_id = read_u16_be(data, rec + 6)
+        let n_len = read_u16_be(data, rec + 8).to(uint)
+        let n_off = read_u16_be(data, rec + 10).to(uint)
+        if name_id == 6 && n_len > 0 && str_offset + n_off <= length && n_len <= length - (str_offset + n_off) {
+            if platform == 3 && best_win_len == 0 {
+                best_win_off = off + str_offset + n_off
+                best_win_len = n_len
+            } else if platform == 1 && best_mac_len == 0 {
+                best_mac_off = off + str_offset + n_off
+                best_mac_len = n_len
+            }
+        }
+        i++
+    }
+
+    let out = ByteBuffer.new(32)
+    if best_mac_len > 0 {
+        let j: uint = 0
+        while j < best_mac_len && out.length < 64 {
+            let c = data[best_mac_off + j]
+            if is_pdf_font_name_char(c) : out.write_byte(c)
+            j++
+        }
+    } else if best_win_len >= 2 {
+        let j: uint = 0
+        while j + 1 < best_win_len && out.length < 64 {
+            let hi = data[best_win_off + j]
+            let lo = data[best_win_off + j + 1]
+            if hi == 0 && is_pdf_font_name_char(lo) : out.write_byte(lo)
+            j += 2
+        }
+    }
+    return out.into_string()
+}
+
+fn is_pdf_font_name_char(c: u8) bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+fn parse_ttf_cmap(data: local &[u8], off: uint, length: uint) (u16, Array[CmapGroup], Array[Cmap4Segment]) !Error {
+    let num_sub = read_u16_be(data, off + 2).to(uint)
+    if 4 + num_sub * 8 > length {
+        throw .invalid_argument("Truncated TrueType 'cmap' table")
+    }
+
+    let best_prio: uint = 0
+    let best_sub_off: uint = 0
+    let best_fmt: u16 = 0
+
+    let i: uint = 0
+    while i < num_sub {
+        let rec = off + 4 + i * 8
+        let plat = read_u16_be(data, rec)
+        let enc = read_u16_be(data, rec + 2)
+        let rel = read_u32_be(data, rec + 4).to(uint)
+        if rel < length && length - rel >= 2 {
+            let sub_off = off + rel
+            let fmt = read_u16_be(data, sub_off)
+            let prio: uint = 0
+            if fmt == 12 && ((plat == 3 && enc == 10) || (plat == 0 && enc == 4)) {
+                prio = 5
+            } else if fmt == 12 && (plat == 0 || plat == 3) {
+                prio = 4
+            } else if fmt == 4 && ((plat == 3 && enc == 1) || (plat == 0 && enc == 3)) {
+                prio = 3
+            } else if fmt == 4 && (plat == 0 || plat == 3) {
+                prio = 2
+            } else if (fmt == 6 || fmt == 0) && best_prio == 0 {
+                prio = 1
+            }
+            if prio > best_prio {
+                best_prio = prio
+                best_sub_off = sub_off
+                best_fmt = fmt
+            }
+        }
+        i++
+    }
+
+    if best_prio == 0 {
+        throw .invalid_argument("TrueType font has no supported Unicode 'cmap' subtable (formats 4, 12, 6, or 0)")
+    }
+
+    let cmap_end = off + length
+    let groups = Array[CmapGroup]{}
+    let segs4 = Array[Cmap4Segment]{}
+
+    if best_fmt == 12 {
+        if cmap_end - best_sub_off < 16 {
+            throw .invalid_argument("Truncated TrueType cmap format 12 subtable")
+        }
+        let n_groups = read_u32_be(data, best_sub_off + 12).to(uint)
+        if n_groups > MAX_CMAP_GROUPS || 16 + n_groups * 12 > cmap_end - best_sub_off {
+            throw .invalid_argument("Invalid TrueType cmap format 12 group count")
+        }
+        let gi: uint = 0
+        while gi < n_groups {
+            let gpos = best_sub_off + 16 + gi * 12
+            let sc = read_u32_be(data, gpos)
+            let ec = read_u32_be(data, gpos + 4)
+            let sg = read_u32_be(data, gpos + 8)
+            if ec >= sc {
+                groups.append(CmapGroup { start_char: sc, end_char: ec, start_gid: sg })
+            }
+            gi++
+        }
+        return (12, groups, segs4)
+    }
+
+    if best_fmt == 4 {
+        if cmap_end - best_sub_off < 14 {
+            throw .invalid_argument("Truncated TrueType cmap format 4 subtable")
+        }
+        let seg_count_x2 = read_u16_be(data, best_sub_off + 6).to(uint)
+        if seg_count_x2 < 2 || (seg_count_x2 & 1) != 0 {
+            throw .invalid_argument("Invalid TrueType cmap format 4 segCount")
+        }
+        let seg_count = seg_count_x2 / 2
+        let end_codes_off = best_sub_off + 14
+        let start_codes_off = end_codes_off + seg_count_x2 + 2
+        let id_delta_off = start_codes_off + seg_count_x2
+        let id_range_off = id_delta_off + seg_count_x2
+        if id_range_off + seg_count_x2 > cmap_end {
+            throw .invalid_argument("Truncated TrueType cmap format 4 arrays")
+        }
+        let si: uint = 0
+        while si < seg_count {
+            let ec = read_u16_be(data, end_codes_off + si * 2)
+            let sc = read_u16_be(data, start_codes_off + si * 2)
+            let delta = read_i16_be(data, id_delta_off + si * 2).to(i32)
+            let roff_pos = id_range_off + si * 2
+            let roff = read_u16_be(data, roff_pos)
+            segs4.append(Cmap4Segment {
+                start_code: sc
+                end_code: ec
+                id_delta: delta
+                id_range_offset: roff
+                range_offset_pos: roff_pos
+            })
+            si++
+        }
+        return (4, groups, segs4)
+    }
+
+    if best_fmt == 6 {
+        if cmap_end - best_sub_off < 10 {
+            throw .invalid_argument("Truncated TrueType cmap format 6 subtable")
+        }
+        let first_code = read_u16_be(data, best_sub_off + 6).to(u32)
+        let entry_count = read_u16_be(data, best_sub_off + 8).to(uint)
+        if 10 + entry_count * 2 > cmap_end - best_sub_off {
+            throw .invalid_argument("Truncated TrueType cmap format 6 entries")
+        }
+        let ei: uint = 0
+        while ei < entry_count {
+            let gid = read_u16_be(data, best_sub_off + 10 + ei * 2).to(u32)
+            if gid != 0 {
+                let c = first_code + ei.to(u32)
+                groups.append(CmapGroup { start_char: c, end_char: c, start_gid: gid })
+            }
+            ei++
+        }
+        return (6, groups, segs4)
+    }
+
+    // Format 0 (256-byte table)
+    if cmap_end - best_sub_off < 262 {
+        throw .invalid_argument("Truncated TrueType cmap format 0 subtable")
+    }
+    let ci: uint = 0
+    while ci < 256 {
+        let gid = data[best_sub_off + 6 + ci].to(u32)
+        if gid != 0 {
+            let c = ci.to(u32)
+            groups.append(CmapGroup { start_char: c, end_char: c, start_gid: gid })
+        }
+        ci++
+    }
+    return (0, groups, segs4)
+}
+
+fn lookup_cmap_groups(groups: Array[CmapGroup], cp: u32) u32 {
+    if groups.length == 0 : return 0
+    let lo: uint = 0
+    let hi: uint = groups.length
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let g = groups[mid]
+        if cp < g.start_char {
+            hi = mid
+        } else if cp > g.end_char {
+            lo = mid + 1
+        } else {
+            return g.start_gid + (cp - g.start_char)
+        }
+    }
+    return 0
+}
+
+fn lookup_cmap4(segs: Array[Cmap4Segment], raw: String, cp: u16) u32 {
+    if segs.length == 0 : return 0
+    let lo: uint = 0
+    let hi: uint = segs.length
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let seg = segs[mid]
+        if cp > seg.end_code {
+            lo = mid + 1
+        } else if cp < seg.start_code {
+            hi = mid
+        } else {
+            if seg.id_range_offset == 0 {
+                return ((cp.to(i32) + seg.id_delta) & 0xFFFF).to(u32)
+            }
+            let addr = seg.range_offset_pos + seg.id_range_offset.to(uint) + (cp - seg.start_code).to(uint) * 2
+            if addr + 2 > raw.length : return 0
+            let raw_gid = (raw[addr].to(u16) << 8) | raw[addr + 1].to(u16)
+            if raw_gid == 0 : return 0
+            return ((raw_gid.to(i32) + seg.id_delta) & 0xFFFF).to(u32)
+        }
+    }
+    return 0
+}
+
+/// Builds a PDF `/ToUnicode` CMap stream mapping all used glyph IDs of `font` back to Unicode.
+fn build_tounicode_cmap(font: FontRef) String {
+    let gids = font.used_gids.keys()
+    gids.sort()
+
+    let out = ByteBuffer.new(512 + gids.length * 16)
+    out.write("/CIDInit /ProcSet findresource begin\n")
+    out.write("12 dict begin\n")
+    out.write("begincmap\n")
+    out.write("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.write("/CMapName /Adobe-Identity-UCS def\n")
+    out.write("/CMapType 2 def\n")
+    out.write("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+
+    // PDF spec requires at most 100 entries per beginbfchar..endbfchar block
+    let i: uint = 0
+    while i < gids.length {
+        let chunk = gids.length - i
+        if chunk > 100 : chunk = 100
+        out.write_uint_ascii(chunk)
+        out.write(" beginbfchar\n")
+        let j: uint = 0
+        while j < chunk {
+            let gid = gids[i + j]
+            let cp = font.used_gids.get(gid) !? 0xFFFD
+            out.write_byte('<')
+            write_hex_u16(out, gid)
+            out.write("> <")
+            if cp <= 0xFFFF {
+                write_hex_u16(out, cp.to(u16))
+            } else if cp <= 0x10FFFF {
+                let v = cp - 0x10000
+                let hi = (0xD800 + (v >> 10)).to(u16)
+                let lo = (0xDC00 + (v & 0x3FF)).to(u16)
+                write_hex_u16(out, hi)
+                write_hex_u16(out, lo)
+            } else {
+                write_hex_u16(out, 0xFFFD)
+            }
+            out.write(">\n")
+            j++
+        }
+        out.write("endbfchar\n")
+        i += chunk
+    }
+
+    out.write("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    return out.into_string()
+}
+
+/// Writes a compact CIDFont `/W [...]` width array for all used glyphs of `font`.
+fn write_cid_widths_array(out: ByteBuffer, font: FontRef) {
+    let gids = font.used_gids.keys()
+    gids.sort()
+    out.write_byte('[')
+    let i: uint = 0
+    while i < gids.length {
+        if i > 0 : out.write_byte(' ')
+        let start_gid = gids[i]
+        out.write_uint_ascii(start_gid.to(uint))
+        out.write(" [")
+        out.write_uint_ascii(font.glyph_width(start_gid).to(uint))
+        let prev = start_gid
+        i++
+        while i < gids.length && gids[i] == prev + 1 {
+            out.write_byte(' ')
+            out.write_uint_ascii(font.glyph_width(gids[i]).to(uint))
+            prev = gids[i]
+            i++
+        }
+        out.write_byte(']')
+    }
+    out.write_byte(']')
+}

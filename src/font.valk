@@ -17,6 +17,7 @@
 }
 
 value FONT_COUNT (14)
+value TAB_SPACES (4)
 
 fn font_from_index(idx: uint) Font {
     match idx {
@@ -58,6 +59,57 @@ fn font_from_index(idx: uint) Font {
     }
 }
 
+/// Returns the typographic ascent (distance above the baseline) in points for `font` at `size`.
++ fn font_ascent(font: Font, size: float) float {
+    let s = sanitize_font_size(size)
+    if s <= 0.0 : return 0.0
+    let units: float = 718.0
+    match font {
+        Font.helvetica, Font.helvetica_bold, Font.helvetica_oblique, Font.helvetica_bold_oblique => units = 718.0
+        Font.times_roman, Font.times_bold, Font.times_italic, Font.times_bold_italic => units = 683.0
+        Font.courier, Font.courier_bold, Font.courier_oblique, Font.courier_bold_oblique => units = 629.0
+        Font.symbol, Font.zapf_dingbats => units = 800.0
+    }
+    return units * s / 1000.0
+}
+
+/// Returns the typographic descent (negative distance below the baseline) in points for `font` at `size`.
++ fn font_descent(font: Font, size: float) float {
+    let s = sanitize_font_size(size)
+    if s <= 0.0 : return 0.0
+    let units: float = -207.0
+    match font {
+        Font.helvetica, Font.helvetica_bold, Font.helvetica_oblique, Font.helvetica_bold_oblique => units = -207.0
+        Font.times_roman, Font.times_bold, Font.times_italic, Font.times_bold_italic => units = -217.0
+        Font.courier, Font.courier_bold, Font.courier_oblique, Font.courier_bold_oblique => units = -157.0
+        Font.symbol, Font.zapf_dingbats => units = -200.0
+    }
+    return units * s / 1000.0
+}
+
+/// Returns the capital letter height in points for `font` at `size`.
++ fn font_cap_height(font: Font, size: float) float {
+    let s = sanitize_font_size(size)
+    if s <= 0.0 : return 0.0
+    let units: float = 718.0
+    match font {
+        Font.helvetica, Font.helvetica_bold, Font.helvetica_oblique, Font.helvetica_bold_oblique => units = 718.0
+        Font.times_roman => units = 662.0
+        Font.times_bold => units = 676.0
+        Font.times_italic => units = 653.0
+        Font.times_bold_italic => units = 669.0
+        Font.courier, Font.courier_bold, Font.courier_oblique, Font.courier_bold_oblique => units = 562.0
+        Font.symbol => units = 673.0
+        Font.zapf_dingbats => units = 700.0
+    }
+    return units * s / 1000.0
+}
+
+fn sanitize_font_size(size: float) float {
+    if size != size || size <= 0.0 || size > 1e6 : return 0.0
+    return size
+}
+
 fn font_resource_name(font: Font) String {
     let idx = font.to(uint) + 1
     return "F" + idx
@@ -67,13 +119,68 @@ fn font_uses_win_ansi(font: Font) bool {
     return font != Font.symbol && font != Font.zapf_dingbats
 }
 
-/// Encodes a UTF-8 string into WinAnsiEncoding (Windows-1252) bytes for PDF Type1 fonts.
+/// Decodes one UTF-8 scalar value starting at `index` in `bytes`.
 ///
-/// Supports ASCII, Latin-1 Supplement (`U+00A0`..`U+00FF`), and common typographic symbols
-/// (`€`, `—`, `–`, `“`, `”`, `‘`, `’`, `•`, `…`, `™`, `Š`, `Œ`, `Ž`, `Ÿ`, etc.). Unmapped
-/// codepoints are replaced with `?`.
-+ fn encode_win_ansi(text: String) String {
-    let out = ByteBuffer.new(text.length)
+/// Validates continuation bytes (`0x80..0xBF`), rejects overlong encodings, UTF-16 surrogates
+/// (`U+D800..U+DFFF`), and codepoints above `U+10FFFF`. Any malformed byte yields `(0xFFFD, 1)`.
+fn decode_utf8_at(bytes: local &[u8], index: uint) (u32, uint) {
+    let len = bytes.length
+    if index >= len : return (0xFFFD, 0)
+    let b0 = bytes[index]
+    if b0 < 0x80 {
+        return (b0.to(u32), 1)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if index + 1 < len {
+            let b1 = bytes[index + 1]
+            if (b1 & 0xC0) == 0x80 {
+                let cp = ((b0 & 0x1F).to(u32) << 6) | (b1 & 0x3F).to(u32)
+                return (cp, 2)
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if index + 2 < len {
+            let b1 = bytes[index + 1]
+            let b2 = bytes[index + 2]
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                // Reject overlong 3-byte sequences and UTF-16 surrogates (U+D800..U+DFFF)
+                let overlong = b0 == 0xE0 && b1 < 0xA0
+                let surrogate = b0 == 0xED && b1 >= 0xA0
+                if !overlong && !surrogate {
+                    let cp = ((b0 & 0x0F).to(u32) << 12) | ((b1 & 0x3F).to(u32) << 6) | (b2 & 0x3F).to(u32)
+                    return (cp, 3)
+                }
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if index + 3 < len {
+            let b1 = bytes[index + 1]
+            let b2 = bytes[index + 2]
+            let b3 = bytes[index + 3]
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+                let overlong = b0 == 0xF0 && b1 < 0x90
+                let too_large = b0 == 0xF4 && b1 >= 0x90
+                if !overlong && !too_large {
+                    let cp = ((b0 & 0x07).to(u32) << 18) | ((b1 & 0x3F).to(u32) << 12) | ((b2 & 0x3F).to(u32) << 6) | (b3 & 0x3F).to(u32)
+                    return (cp, 4)
+                }
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    return (0xFFFD, 1)
+}
+
+/// Appends WinAnsiEncoding (Windows-1252) bytes for UTF-8 `text` directly into `out`.
+///
+/// Returns the number of bytes written into `out`. Unmapped or malformed UTF-8 sequences
+/// are written as `?`.
++ fn encode_win_ansi_in(text: local &[u8], out: ByteBuffer) uint {
+    let start_len = out.length
     let len = text.length
     let i: uint = 0
     while i < len {
@@ -83,32 +190,22 @@ fn font_uses_win_ansi(font: Font) bool {
             i++
             continue
         }
-        let cp: u32 = 0
-        let advance: uint = 1
-        if (b0 & 0xE0) == 0xC0 && i + 1 < len {
-            let b1 = text[i + 1]
-            cp = ((b0 & 0x1F).to(u32) << 6) | (b1 & 0x3F).to(u32)
-            advance = 2
-        } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
-            let b1 = text[i + 1]
-            let b2 = text[i + 2]
-            cp = ((b0 & 0x0F).to(u32) << 12) | ((b1 & 0x3F).to(u32) << 6) | (b2 & 0x3F).to(u32)
-            advance = 3
-        } else if (b0 & 0xF8) == 0xF0 && i + 3 < len {
-            let b1 = text[i + 1]
-            let b2 = text[i + 2]
-            let b3 = text[i + 3]
-            cp = ((b0 & 0x07).to(u32) << 18) | ((b1 & 0x3F).to(u32) << 12) | ((b2 & 0x3F).to(u32) << 6) | (b3 & 0x3F).to(u32)
-            advance = 4
-        } else {
-            out.write_byte('?')
-            i++
-            continue
-        }
+        let cp, step = decode_utf8_at(text, i)
         out.write_byte(codepoint_to_win_ansi(cp))
-        i += advance
+        i += step
     }
-    return out.to_string()
+    return out.length - start_len
+}
+
+/// Encodes a UTF-8 string into WinAnsiEncoding (Windows-1252) bytes for PDF Type1 fonts.
+///
+/// Supports ASCII, Latin-1 Supplement (`U+00A0`..`U+00FF`), and common typographic symbols
+/// (`€`, `—`, `–`, `“`, `”`, `‘`, `’`, `•`, `…`, `™`, `Š`, `Œ`, `Ž`, `Ÿ`, etc.). Unmapped
+/// codepoints are replaced with `?`.
++ fn encode_win_ansi(text: String) String {
+    let out = ByteBuffer.new(text.length)
+    encode_win_ansi_in(text, out)
+    return out.into_string()
 }
 
 fn codepoint_to_win_ansi(cp: u32) u8 {
@@ -146,6 +243,26 @@ fn codepoint_to_win_ansi(cp: u32) u8 {
     }
 }
 
+fn write_escaped_pdf_byte(out: ByteBuffer, b: u8) {
+    if b == '(' || b == ')' || b == '\\' {
+        out.write_byte('\\')
+        out.write_byte(b)
+    } else if b == '\n' {
+        out.write("\\n")
+    } else if b == '\r' {
+        out.write("\\r")
+    } else if b == '\t' {
+        out.write("\\t")
+    } else if b < 0x20 || b >= 0x7F {
+        out.write_byte('\\')
+        out.write_byte('0' + ((b >> 6) & 7))
+        out.write_byte('0' + ((b >> 3) & 7))
+        out.write_byte('0' + (b & 7))
+    } else {
+        out.write_byte(b)
+    }
+}
+
 /// Writes `bytes` as an escaped PDF literal string `(...)`.
 ///
 /// Escapes `\`, `(`, `)`, control characters, and non-ASCII bytes using PDF octal escapes
@@ -154,30 +271,42 @@ fn write_pdf_literal_string(out: ByteBuffer, bytes: local &[u8]) {
     out.write_byte('(')
     let i: uint = 0
     while i < bytes.length {
-        let b = bytes[i]
-        if b == '(' || b == ')' || b == '\\' {
-            out.write_byte('\\')
-            out.write_byte(b)
-        } else if b == '\n' {
-            out.write("\\n")
-        } else if b == '\r' {
-            out.write("\\r")
-        } else if b == '\t' {
-            out.write("\\t")
-        } else if b < 0x20 || b >= 0x7F {
-            out.write_byte('\\')
-            out.write_byte('0' + ((b >> 6) & 7))
-            out.write_byte('0' + ((b >> 3) & 7))
-            out.write_byte('0' + (b & 7))
-        } else {
-            out.write_byte(b)
-        }
+        write_escaped_pdf_byte(out, bytes[i])
         i++
     }
     out.write_byte(')')
 }
 
-/// Writes a UTF-8 string for PDF document metadata (`/Info` entries).
+/// Writes UTF-8 `text` directly as an escaped PDF literal string `(...)` without intermediate
+/// allocations. Expands `\t` to `TAB_SPACES` spaces so rendered output matches measured widths.
+fn write_pdf_type1_string(out: ByteBuffer, text: local &[u8], win_ansi: bool) {
+    out.write_byte('(')
+    let len = text.length
+    let i: uint = 0
+    while i < len {
+        let b0 = text[i]
+        if b0 == '\t' {
+            let t: uint = 0
+            while t < TAB_SPACES {
+                out.write_byte(' ')
+                t++
+            }
+            i++
+            continue
+        }
+        if !win_ansi || b0 < 0x80 {
+            write_escaped_pdf_byte(out, b0)
+            i++
+            continue
+        }
+        let cp, step = decode_utf8_at(text, i)
+        write_escaped_pdf_byte(out, codepoint_to_win_ansi(cp))
+        i += step
+    }
+    out.write_byte(')')
+}
+
+/// Writes a UTF-8 string for PDF document metadata (`/Info` entries and `/Outlines` titles).
 ///
 /// Plain ASCII strings are written as PDF literal strings; strings containing non-ASCII
 /// codepoints are written as UTF-16BE hex strings with a BOM (`<FEFF...>`) per PDF 1.4.
@@ -199,32 +328,18 @@ fn write_pdf_text_string(out: ByteBuffer, text: String) {
     i = 0
     let len = text.length
     while i < len {
-        let b0 = text[i]
-        let cp: u32 = 0
-        if b0 < 0x80 {
-            cp = b0.to(u32)
-            i++
-        } else if (b0 & 0xE0) == 0xC0 && i + 1 < len {
-            cp = ((b0 & 0x1F).to(u32) << 6) | (text[i + 1] & 0x3F).to(u32)
-            i += 2
-        } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
-            cp = ((b0 & 0x0F).to(u32) << 12) | ((text[i + 1] & 0x3F).to(u32) << 6) | (text[i + 2] & 0x3F).to(u32)
-            i += 3
-        } else if (b0 & 0xF8) == 0xF0 && i + 3 < len {
-            cp = ((b0 & 0x07).to(u32) << 18) | ((text[i + 1] & 0x3F).to(u32) << 12) | ((text[i + 2] & 0x3F).to(u32) << 6) | (text[i + 3] & 0x3F).to(u32)
-            i += 4
-        } else {
-            cp = 0xFFFD
-            i++
-        }
+        let cp, step = decode_utf8_at(text, i)
+        i += step
         if cp <= 0xFFFF {
             write_hex_u16(out, cp.to(u16))
-        } else {
+        } else if cp <= 0x10FFFF {
             let v = cp - 0x10000
             let hi = (0xD800 + (v >> 10)).to(u16)
             let lo = (0xDC00 + (v & 0x3FF)).to(u16)
             write_hex_u16(out, hi)
             write_hex_u16(out, lo)
+        } else {
+            write_hex_u16(out, 0xFFFD)
         }
     }
     out.write_byte('>')
@@ -238,25 +353,55 @@ fn write_hex_u16(out: ByteBuffer, v: u16) {
     out.write_byte(hex[(v & 0xF).to(uint)])
 }
 
+/// Measures the rendered width of UTF-8 `text` bytes in points with zero allocations.
++ fn measure_text_bytes(text: local &[u8], font: Font, size: float) float {
+    return measure_text_bytes_spaced(text, font, size, 0.0)
+}
+
+fn measure_text_bytes_spaced(text: local &[u8], font: Font, size: float, char_spacing: float) float {
+    let s = sanitize_font_size(size)
+    if text.length == 0 || s <= 0.0 : return 0.0
+    let cs = (char_spacing == char_spacing && char_spacing > -1e4 && char_spacing < 1e4) ? char_spacing : 0.0
+    let win_ansi = font_uses_win_ansi(font)
+    let space_w = glyph_width_1000(font, ' ').to(uint)
+    let total: uint = 0
+    let glyph_count: uint = 0
+    let len = text.length
+    let i: uint = 0
+    while i < len {
+        let b0 = text[i]
+        if b0 == '\t' {
+            total += space_w * TAB_SPACES
+            glyph_count += TAB_SPACES
+            i++
+            continue
+        }
+        if !win_ansi || b0 < 0x80 {
+            total += glyph_width_1000(font, b0).to(uint)
+            glyph_count++
+            i++
+            continue
+        }
+        let cp, step = decode_utf8_at(text, i)
+        total += glyph_width_1000(font, codepoint_to_win_ansi(cp)).to(uint)
+        glyph_count++
+        i += step
+    }
+    let width = total.to(float) * s / 1000.0
+    if cs != 0.0 && glyph_count > 1 {
+        width += cs * (glyph_count - 1).to(float)
+    }
+    return width > 0.0 ? width : 0.0
+}
+
 /// Measures the rendered width of `text` in points when drawn with `font` at `size` points.
 + fn measure_text(text: String, font: Font, size: float) float {
-    if text.length == 0 || size <= 0.0 : return 0.0
-    let encoded = font_uses_win_ansi(font) ? encode_win_ansi(text) : text
-    let total: uint = 0
-    let i: uint = 0
-    while i < encoded.length {
-        total += glyph_width_1000(font, encoded[i]).to(uint)
-        i++
-    }
-    return total.to(float) * size / 1000.0
+    return measure_text_bytes(text, font, size)
 }
 
 fn glyph_width_1000(font: Font, code: u8) u16 {
     if font == Font.courier || font == Font.courier_bold || font == Font.courier_oblique || font == Font.courier_bold_oblique {
-        return 600
-    }
-    if font == Font.symbol || font == Font.zapf_dingbats {
-        return 600
+        return code < 32 ? 0 : 600
     }
     if code < 32 : return 0
     let idx = (code - 32).to(uint)
@@ -267,6 +412,8 @@ fn glyph_width_1000(font: Font, code: u8) u16 {
         Font.times_bold => return TIMES_BOLD_WIDTHS[idx]
         Font.times_italic => return TIMES_ITALIC_WIDTHS[idx]
         Font.times_bold_italic => return TIMES_BOLD_ITALIC_WIDTHS[idx]
+        Font.symbol => return SYMBOL_WIDTHS[idx]
+        Font.zapf_dingbats => return ZAPF_DINGBATS_WIDTHS[idx]
         default => return 600
     }
 }
@@ -372,4 +519,40 @@ global TIMES_BOLD_ITALIC_WIDTHS: [u16 x 224] ({
     722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500,
     500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
     500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444
+})
+
+// Adobe AFM glyph widths (1/1000 em) for Symbol built-in encoding codes 32..255
+global SYMBOL_WIDTHS: [u16 x 224] ({
+    250, 333, 713, 500, 549, 833, 778, 439, 333, 333, 500, 549, 250, 549, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 549, 549, 549, 444,
+    549, 722, 667, 722, 612, 611, 763, 603, 722, 333, 631, 722, 686, 889, 722, 722,
+    768, 741, 556, 592, 611, 690, 439, 768, 645, 795, 611, 333, 863, 333, 658, 500,
+    500, 631, 549, 549, 494, 439, 521, 411, 603, 329, 603, 549, 549, 576, 521, 549,
+    549, 521, 549, 603, 439, 576, 713, 686, 493, 686, 494, 480, 200, 480, 549, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 620, 247, 549, 167, 713, 500, 753, 753, 753, 753, 1042, 987, 603, 987, 603,
+    400, 549, 411, 549, 549, 713, 494, 460, 549, 549, 549, 549, 1000, 603, 1000, 658,
+    823, 686, 795, 987, 768, 768, 823, 768, 768, 713, 713, 713, 713, 713, 713, 713,
+    768, 713, 790, 790, 890, 823, 549, 250, 713, 603, 603, 1042, 987, 603, 987, 603,
+    494, 329, 790, 790, 786, 713, 384, 384, 384, 384, 384, 384, 494, 494, 494, 494,
+    0, 329, 274, 686, 686, 686, 384, 384, 384, 384, 384, 384, 494, 494, 494, 0
+})
+
+// Adobe AFM glyph widths (1/1000 em) for ZapfDingbats built-in encoding codes 32..255
+global ZAPF_DINGBATS_WIDTHS: [u16 x 224] ({
+    278, 974, 961, 974, 980, 719, 789, 790, 791, 690, 960, 939, 549, 855, 911, 933,
+    911, 945, 974, 755, 846, 762, 761, 571, 677, 763, 760, 759, 754, 494, 552, 537,
+    577, 692, 786, 788, 788, 790, 793, 794, 816, 823, 789, 841, 823, 833, 816, 831,
+    923, 744, 723, 749, 790, 792, 695, 776, 768, 792, 759, 707, 708, 682, 701, 826,
+    815, 789, 789, 707, 687, 696, 689, 786, 787, 713, 791, 785, 791, 873, 761, 762,
+    762, 759, 759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392, 668, 668, 0,
+    390, 390, 317, 317, 276, 276, 509, 509, 410, 410, 234, 234, 334, 334, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 732, 544, 544, 910, 667, 760, 760, 776, 595, 694, 626, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928, 928, 834,
+    873, 828, 924, 924, 917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874,
+    0, 874, 760, 946, 771, 865, 771, 888, 967, 888, 831, 873, 927, 970, 918, 0
 })

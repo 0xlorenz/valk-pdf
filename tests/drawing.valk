@@ -1,10 +1,26 @@
 use pdf
 
-test "Color constructors produce expected RGB values" {
+test "Color constructors including hex_str and CMYK" {
     let c = pdf.Color.hex(0x336699)
     assert(c.r > 0.19 && c.r < 0.21)
     assert(c.g > 0.39 && c.g < 0.41)
     assert(c.b > 0.59 && c.b < 0.61)
+
+    let hs1 = pdf.Color.hex_str("#336699") ! { assert(false) return }
+    assert(hs1.r == c.r && hs1.g == c.g && hs1.b == c.b)
+
+    let hs2 = pdf.Color.hex_str("f0a") ! { assert(false) return }
+    assert(hs2.r == 1.0 && hs2.g == 0.0 && hs2.b > 0.66 && hs2.b < 0.67)
+
+    let bad_hex = false
+    pdf.Color.hex_str("#GGGGGG") ! {
+        assert(match E : bool { .invalid_argument(_) => true default => false })
+        bad_hex = true
+    }
+    assert(bad_hex)
+
+    let cmyk = pdf.Color.cmyk(0.1, 0.2, 0.3, 0.4)
+    assert(cmyk.is_cmyk && cmyk.c == 0.1 && cmyk.k == 0.4)
 
     let g = pdf.Color.gray(0.5)
     assert(g.r == 0.5 && g.g == 0.5 && g.b == 0.5)
@@ -43,7 +59,7 @@ test "Vector drawing primitives, dash patterns, and ExtGState opacity" {
         stroke_opacity: 0.8
     })
 
-    // Custom vector path (triangle)
+    // Custom vector path (triangle) + reuse via clear()
     let tri = pdf.Path.new()
         .move_to(50.0, 200.0)
         .line_to(100.0, 280.0)
@@ -74,4 +90,79 @@ test "Vector drawing primitives, dash patterns, and ExtGState opacity" {
     assert(bytes.contains("/Type /ExtGState /ca 0.5 /CA 0.8"))
     assert(bytes.contains("/GS1 gs\n"))
     assert(!bytes.contains("/GS2"))
+}
+
+test "Graphics transforms, clipping, ellipse, polygon, polyline, quad_to, arc, even-odd, and CMYK operators" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page(pdf.PageSize.custom(400.0, 400.0))
+
+    // Transforms + clipping
+    page.save()
+    page.clip_rect(20.0, 20.0, 300.0, 300.0)
+    page.translate(10.0, 15.0)
+    page.scale(1.5, 1.5, 100.0, 100.0)
+    page.rotate(45.0, 100.0, 100.0)
+    page.ellipse(100.0, 100.0, 40.0, 20.0, pdf.DrawStyle {
+        fill_color: pdf.Color.cmyk(0.0, 1.0, 1.0, 0.0)
+        stroke_color: pdf.Color.cmyk(0.0, 0.0, 0.0, 1.0)
+    })
+    page.restore()
+
+    // Polygon + polyline + even-odd fill + clip_path + quad_to + arc + rect + clear
+    let pts = Array[pdf.Point]{
+        pdf.Point.new(50.0, 50.0),
+        pdf.Point.new(120.0, 50.0),
+        pdf.Point.new(85.0, 110.0)
+    }
+    page.polygon(pts, pdf.DrawStyle { fill_color: pdf.Color.blue(), even_odd: true })
+    page.polyline(pts, pdf.DrawStyle { stroke_color: pdf.Color.black(), line_width: 1.5 })
+
+    let p = pdf.Path.new()
+        .move_to(20.0, 200.0)
+        .quad_to(60.0, 150.0, 100.0, 200.0)
+        .arc(150.0, 200.0, 30.0, 20.0, 0.0, 180.0)
+        .close()
+    page.save()
+    page.clip_path(p, true)
+    p.clear().rect(10.0, 10.0, 80.0, 40.0)
+    page.path(p, pdf.DrawStyle { fill_color: pdf.Color.green(), stroke_color: pdf.Color.black(), even_odd: true })
+    page.restore()
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("re W n\n"))
+    assert(bytes.contains("W* n\n"))
+    assert(bytes.contains("1 0 0 1 10 -15 cm\n"))
+    assert(bytes.contains("0 1 1 0 k\n"))
+    assert(bytes.contains("0 0 0 1 K\n"))
+    assert(bytes.contains("f*\n"))
+    assert(bytes.contains("B*\n"))
+}
+
+test "NaN opacity, negative line_width, zero dash arrays, and negative dimensions are safely sanitized" {
+    let nan = 0.0 / 0.0
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+
+    // Repeated NaN opacity must clamp to 0.0 and deduplicate to a SINGLE /GS1 (never leak /GS2, /GS3)
+    page.filled_rect(10.0, 10.0, 50.0, 50.0, pdf.Color.red(), nan)
+    page.filled_rect(70.0, 10.0, 50.0, 50.0, pdf.Color.blue(), nan)
+    page.filled_rect(130.0, 10.0, 50.0, 50.0, pdf.Color.green(), -2.0)
+
+    // All-zero or negative dash pattern must not emit illegal `[0 0] 0 d`
+    page.line(10.0, 80.0, 100.0, 80.0, pdf.Color.black(), -3.0, Array[float]{ 0.0, 0.0 })
+    page.line(10.0, 90.0, 100.0, 90.0, pdf.Color.black(), nan, Array[float]{ -5.0, nan })
+
+    // Invalid rounded_rect / circle dimensions are safely ignored
+    page.rounded_rect(10.0, 100.0, -20.0, 30.0, 5.0, pdf.DrawStyle { fill_color: pdf.Color.red() })
+    page.rounded_rect(10.0, 100.0, nan, 30.0, nan, pdf.DrawStyle { fill_color: pdf.Color.red() })
+    page.circle(50.0, 50.0, nan, pdf.DrawStyle { fill_color: pdf.Color.red() })
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("/Type /ExtGState /ca 0 /CA 1"))
+    assert(!bytes.contains("/GS2"))
+    assert(!bytes.contains(" d\n"))
+    assert(!bytes.contains("NaN"))
+    assert(!bytes.contains("-3 w"))
 }

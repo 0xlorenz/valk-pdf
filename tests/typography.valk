@@ -47,7 +47,7 @@ test "All 14 standard Type1 fonts emit proper BaseFont and Encoding" {
     assert(bytes.contains("/BaseFont /ZapfDingbats >>"))
 }
 
-test "Glyph width measurement for Helvetica, Times, and Courier" {
+test "Glyph width measurement and font metrics for Helvetica, Times, Courier, Symbol, and ZapfDingbats" {
     // Courier is monospace 600 units/em -> 10 chars at 10pt = 60pt
     let cw = pdf.measure_text("0123456789", pdf.Font.courier, 10.0)
     assert(cw > 59.99 && cw < 60.01)
@@ -68,6 +68,102 @@ test "Glyph width measurement for Helvetica, Times, and Courier" {
     // Times-Roman 'M' is 889 units/em
     let tm = pdf.measure_text("M", pdf.Font.times_roman, 10.0)
     assert(tm > 8.88 && tm < 8.90)
+
+    // Symbol and ZapfDingbats use real proportional Adobe AFM widths (not hardcoded 600)
+    let sym_sp = pdf.measure_text(" ", pdf.Font.symbol, 10.0)
+    let sym_m = pdf.measure_text("M", pdf.Font.symbol, 10.0)
+    assert(sym_sp > 2.49 && sym_sp < 2.51) // 250
+    assert(sym_m > 8.88 && sym_m < 8.90)   // 889
+    assert(sym_sp < sym_m)
+
+    let zd_sp = pdf.measure_text(" ", pdf.Font.zapf_dingbats, 10.0)
+    let zd_sc = pdf.measure_text("!", pdf.Font.zapf_dingbats, 10.0)
+    assert(zd_sp > 2.77 && zd_sp < 2.79)   // 278
+    assert(zd_sc > 9.73 && zd_sc < 9.75)   // 974
+    assert(zd_sp < zd_sc)
+
+    // Font metrics helpers
+    assert(pdf.font_ascent(pdf.Font.helvetica, 10.0) > 7.17 && pdf.font_ascent(pdf.Font.helvetica, 10.0) < 7.19)
+    assert(pdf.font_descent(pdf.Font.helvetica, 10.0) < -2.06 && pdf.font_descent(pdf.Font.helvetica, 10.0) > -2.08)
+    assert(pdf.font_cap_height(pdf.Font.times_roman, 10.0) > 6.61 && pdf.font_cap_height(pdf.Font.times_roman, 10.0) < 6.63)
+
+    // NaN and non-positive font sizes safely measure 0
+    let nan = 0.0 / 0.0
+    assert(pdf.measure_text("hello", pdf.Font.helvetica, nan) == 0.0)
+    assert(pdf.measure_text("hello", pdf.Font.helvetica, -5.0) == 0.0)
+    assert(pdf.font_ascent(pdf.Font.helvetica, nan) == 0.0)
+}
+
+test "Zero-allocation slice APIs: measure_text_bytes, encode_win_ansi_in, LineWrapper, wrap_text_ranges, text_bytes" {
+    let sample = "Hello €100 — café world from Valk PDF!"
+    assert(pdf.measure_text_bytes(sample, pdf.Font.helvetica, 11.0) == pdf.measure_text(sample, pdf.Font.helvetica, 11.0))
+
+    // Buffer-reusing WinAnsi encoding
+    let buf = ByteBuffer.new(64)
+    let written = pdf.encode_win_ansi_in("€50 — café", buf)
+    assert(written == buf.length)
+    assert(buf.to_string() == pdf.encode_win_ansi("€50 — café"))
+
+    // Zero-copy wrap_text_ranges and reusable wrap_text_ranges_in
+    let ranges = pdf.wrap_text_ranges(sample, 90.0, pdf.Font.helvetica, 10.0)
+    let strings = pdf.wrap_text(sample, 90.0, pdf.Font.helvetica, 10.0)
+    assert(ranges.length == strings.length)
+    let i: uint = 0
+    while i < ranges.length {
+        assert(ranges[i].slice(sample).to_string() == strings[i])
+        assert(pdf.measure_text_bytes(ranges[i].slice(sample), pdf.Font.helvetica, 10.0) <= 90.01)
+        i++
+    }
+
+    // Reusable LineWrapper streaming + reset
+    let wrapper = pdf.LineWrapper.new(90.0, pdf.Font.helvetica, 10.0)
+    let count1: uint = 0
+    while true {
+        let r = wrapper.next(sample)
+        if !isset(r) : break
+        assert(r.slice(sample).to_string() == strings[count1])
+        count1++
+    }
+    assert(count1 == strings.length)
+
+    wrapper.reset(50.0)
+    let count2: uint = 0
+    while true {
+        let r = wrapper.next(sample)
+        if !isset(r) : break
+        assert(pdf.measure_text_bytes(r.slice(sample), pdf.Font.helvetica, 10.0) <= 50.01)
+        count2++
+    }
+    assert(count2 > count1)
+
+    // Direct byte-slice drawing
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+    page.text_bytes(40.0, 40.0, sample)
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(Hello \\200100 \\227 caf\\351 world from Valk PDF!) Tj"))
+}
+
+test "Tab expansion consistency and whitespace-only paragraph preservation" {
+    let tab_w = pdf.measure_text("\t", pdf.Font.courier, 10.0)
+    let four_sp = pdf.measure_text("    ", pdf.Font.courier, 10.0)
+    assert(tab_w == four_sp)
+
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page()
+    page.text(50.0, 50.0, "A\tB")
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(A    B) Tj"))
+
+    // Whitespace-only line wider than max_width is preserved instead of silently dropped
+    let ws = "A\n                    \nB"
+    let lines = pdf.wrap_text(ws, 30.0, pdf.Font.courier, 10.0)
+    assert(lines.length == 3)
+    assert(lines[0] == "A")
+    assert(lines[1] == "")
+    assert(lines[2] == "B")
 }
 
 test "WinAnsi UTF-8 encoding and PDF literal string escaping" {
@@ -85,7 +181,7 @@ test "WinAnsi UTF-8 encoding and PDF literal string escaping" {
     assert(bytes.contains("(Price: \\20099 \\227 caf\\351 \\(ok\\) \\\\path) Tj"))
 }
 
-test "Text wrapping, explicit newlines, long words, and alignment" {
+test "Text wrapping, justification (Tw), decorations, opacity, and char_spacing (Tc)" {
     let text = "The quick brown fox jumps over the lazy dog.\n\nSecond paragraph."
     let lines = pdf.wrap_text(text, 120.0, pdf.Font.helvetica, 10.0)
     assert(lines.length >= 4)
@@ -100,24 +196,37 @@ test "Text wrapping, explicit newlines, long words, and alignment" {
         assert(pdf.measure_text(line, pdf.Font.courier, 10.0) <= 50.01)
     }
 
-    // Verify text_wrapped height and alignment coordinates
+    // Verify text_wrapped with justify emits Tw word spacing for non-last lines, plus Tc/opacity/decorations
     let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
     let page = doc.add_page()
-    let h = page.text_wrapped(50.0, 100.0, 100.0, "Hello world from Valk PDF layout", pdf.TextStyle {
+    let h = page.text_wrapped(50.0, 100.0, 140.0, "The quick brown fox jumps over the lazy dog again and again.", pdf.TextStyle {
         font: pdf.Font.helvetica
         size: 10.0
         line_height: 1.4
-        align: pdf.TextAlign.center
+        align: pdf.TextAlign.justify
     })
     assert(h > 14.0)
 
+    page.text(50.0, 180.0, "Decorated spaced text", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 12.0
+        opacity: 0.6
+        underline: true
+        strikethrough: true
+        char_spacing: 1.5
+    })
+
     // Right-aligned courier: "ABCD" is 24pt wide in a 100pt box at x=50 -> starts at x=126
-    page.text_aligned(50.0, 200.0, 100.0, "ABCD", pdf.TextStyle {
+    page.text_aligned(50.0, 220.0, 100.0, "ABCD", pdf.TextStyle {
         font: pdf.Font.courier
         size: 10.0
         align: pdf.TextAlign.right
     })
+
     let bytes = doc.to_bytes()
     verify_pdf_structure(bytes)
+    assert(bytes.contains(" Tw\n"))
+    assert(bytes.contains("1.5 Tc\n"))
+    assert(bytes.contains("/ca 0.6 /CA 0.6"))
     assert(bytes.contains("\n126 "))
 }

@@ -1,8 +1,8 @@
 /// Thrown when building or writing a PDF fails.
 ///
 /// - `invalid_image(message)`: the supplied image bytes or dimensions are invalid or unsupported.
-/// - `invalid_argument(message)`: a caller passed an invalid size, dimension, or option.
-/// - `io(message)`: writing the PDF to a file or `io.Writer` failed.
+/// - `invalid_argument(message)`: a caller passed an invalid font, hex color, option, or exceeded PDF limits.
+/// - `io(message)`: reading a resource file or writing the PDF to a file or `io.Writer` failed.
 + union Error {
     invalid_image(String)
     invalid_argument(String)

@@ -1,4 +1,17 @@
-/// An RGB color with channels in `0.0..1.0`.
+use valk.math
+
+/// A 2D point in top-left page coordinates (points).
++ struct Point {
+    + x: float (0.0)
+    + y: float (0.0)
+
+    /// Creates a `Point` at `(x, y)`.
+    + static fn new(x: float, y: float) Point {
+        return Point { x: x, y: y }
+    }
+}
+
+/// A PDF color in DeviceRGB (`0.0..1.0`) or DeviceCMYK (`0.0..1.0`).
 + struct Color {
     /// Red channel (`0.0..1.0`).
     + r: float (0.0)
@@ -6,6 +19,16 @@
     + g: float (0.0)
     /// Blue channel (`0.0..1.0`).
     + b: float (0.0)
+    /// Cyan channel (`0.0..1.0`) when `is_cmyk` is `true`.
+    + c: float (0.0)
+    /// Magenta channel (`0.0..1.0`) when `is_cmyk` is `true`.
+    + m: float (0.0)
+    /// Yellow channel (`0.0..1.0`) when `is_cmyk` is `true`.
+    + y: float (0.0)
+    /// Key (black) channel (`0.0..1.0`) when `is_cmyk` is `true`.
+    + k: float (0.0)
+    /// When `true`, PDF drawing emits native DeviceCMYK (`k`/`K`) operators instead of DeviceRGB.
+    + is_cmyk: bool (false)
 
     /// Creates a color from 8-bit RGB channels (`0..255`).
     + static fn rgb(r: u8, g: u8, b: u8) Color {
@@ -33,6 +56,50 @@
         return Color.rgb(r, g, b)
     }
 
+    /// Parses a CSS-style hex color string (`"#RRGGBB"`, `"RRGGBB"`, `"#RGB"`, or `"RGB"`).
+    ///
+    /// Throws `Error.invalid_argument` if the string is not a valid 3- or 6-digit hex color.
+    + static fn hex_str(hex: String) Color !Error {
+        let start: uint = 0
+        if hex.length > 0 && hex[0] == '#' {
+            start = 1
+        }
+        let n = hex.length - start
+        if n == 6 {
+            let r = (parse_hex_nibble(hex[start]) !> << 4) | (parse_hex_nibble(hex[start + 1]) !>)
+            let g = (parse_hex_nibble(hex[start + 2]) !> << 4) | (parse_hex_nibble(hex[start + 3]) !>)
+            let b = (parse_hex_nibble(hex[start + 4]) !> << 4) | (parse_hex_nibble(hex[start + 5]) !>)
+            return Color.rgb(r, g, b)
+        }
+        if n == 3 {
+            let rn = parse_hex_nibble(hex[start]) !>
+            let gn = parse_hex_nibble(hex[start + 1]) !>
+            let bn = parse_hex_nibble(hex[start + 2]) !>
+            return Color.rgb((rn << 4) | rn, (gn << 4) | gn, (bn << 4) | bn)
+        }
+        throw .invalid_argument("Invalid hex color string: " + hex)
+    }
+
+    /// Creates a native DeviceCMYK color with channels clamped to `0.0..1.0`.
+    ///
+    /// Also populates approximate `r`, `g`, `b` channels for inspection.
+    + static fn cmyk(c: float, m: float, y: float, k: float) Color {
+        let cc = clamp01(c)
+        let cm = clamp01(m)
+        let cy = clamp01(y)
+        let ck = clamp01(k)
+        return Color {
+            r: (1.0 - cc) * (1.0 - ck)
+            g: (1.0 - cm) * (1.0 - ck)
+            b: (1.0 - cy) * (1.0 - ck)
+            c: cc
+            m: cm
+            y: cy
+            k: ck
+            is_cmyk: true
+        }
+    }
+
     /// Creates a grayscale color from `0.0` (black) to `1.0` (white).
     + static fn gray(v: float) Color {
         let c = clamp01(v)
@@ -55,6 +122,13 @@
     + static fn blue() Color { return Color.hex(0x2563EB) }
 }
 
+fn parse_hex_nibble(c: u8) u8 !Error {
+    if c >= '0' && c <= '9' : return c - '0'
+    if c >= 'a' && c <= 'f' : return c - 'a' + 10
+    if c >= 'A' && c <= 'F' : return c - 'A' + 10
+    throw .invalid_argument("Invalid hex digit in color string")
+}
+
 /// Stroke, fill, dash, and opacity settings for vector drawing primitives.
 + struct DrawStyle {
     /// Stroke color; `null` disables stroking.
@@ -75,6 +149,8 @@
     + line_cap: u8 (0)
     /// Line join style: `0` = miter, `1` = round, `2` = bevel.
     + line_join: u8 (0)
+    /// When `true`, uses the even-odd fill rule (`f*` / `B*`) instead of nonzero winding (`f` / `B`).
+    + even_odd: bool (false)
 }
 
 enum PathOp : u8 {
@@ -94,24 +170,48 @@ struct PathSegment {
     y3: float (0.0)
 }
 
-/// A sequence of vector path commands in top-left page coordinates.
+/// A reusable sequence of vector path commands in top-left page coordinates.
 + class Path {
     segments: Array[PathSegment] (.{})
+    cur_x: float (0.0)
+    cur_y: float (0.0)
+    start_x: float (0.0)
+    start_y: float (0.0)
+    has_cur: bool (false)
 
     /// Creates an empty vector path.
     + static fn new() Path {
         return Path {}
     }
 
+    /// Clears all path segments so this `Path` can be reused without re-allocating.
+    + fn clear() Path {
+        this.segments.clear()
+        this.cur_x = 0.0
+        this.cur_y = 0.0
+        this.start_x = 0.0
+        this.start_y = 0.0
+        this.has_cur = false
+        return this
+    }
+
     /// Starts a new subpath at `(x, y)`.
     + fn move_to(x: float, y: float) Path {
         this.segments.append(PathSegment { op: PathOp.move_to, x1: x, y1: y })
+        this.cur_x = x
+        this.cur_y = y
+        this.start_x = x
+        this.start_y = y
+        this.has_cur = true
         return this
     }
 
     /// Appends a straight line segment to `(x, y)`.
     + fn line_to(x: float, y: float) Path {
         this.segments.append(PathSegment { op: PathOp.line_to, x1: x, y1: y })
+        this.cur_x = x
+        this.cur_y = y
+        this.has_cur = true
         return this
     }
 
@@ -123,20 +223,106 @@ struct PathSegment {
             x2: cx2, y2: cy2
             x3: x, y3: y
         })
+        this.cur_x = x
+        this.cur_y = y
+        this.has_cur = true
+        return this
+    }
+
+    /// Appends a quadratic Bezier curve with control point `(cx, cy)` to `(x, y)`.
+    ///
+    /// Automatically elevates the quadratic curve to an exact cubic Bezier curve.
+    + fn quad_to(cx: float, cy: float, x: float, y: float) Path {
+        let x0 = this.has_cur ? this.cur_x : 0.0
+        let y0 = this.has_cur ? this.cur_y : 0.0
+        let cx1 = x0 + (2.0 / 3.0) * (cx - x0)
+        let cy1 = y0 + (2.0 / 3.0) * (cy - y0)
+        let cx2 = x + (2.0 / 3.0) * (cx - x)
+        let cy2 = y + (2.0 / 3.0) * (cy - y)
+        return this.curve_to(cx1, cy1, cx2, cy2, x, y)
+    }
+
+    /// Appends an elliptical arc centered at `(cx, cy)` with radii `(rx, ry)` from `start_deg` to `end_deg`.
+    ///
+    /// Angles are measured in degrees clockwise from the positive x-axis (top-left coordinate system).
+    /// If the path has no current point, moves to the arc start; otherwise connects with `line_to`.
+    + fn arc(cx: float, cy: float, rx: float, ry: float, start_deg: float, end_deg: float) Path {
+        if rx != rx || ry != ry || rx <= 0.0 || ry <= 0.0 : return this
+        if start_deg != start_deg || end_deg != end_deg : return this
+        let sweep = end_deg - start_deg
+        if sweep == 0.0 : return this
+        if sweep > 360.0 : sweep = 360.0
+        if sweep < -360.0 : sweep = -360.0
+
+        let abs_sweep = sweep < 0.0 ? -sweep : sweep
+        let segs = math.ceil(abs_sweep / 90.0).to(uint)
+        if segs == 0 : segs = 1
+        let step_rad = (sweep * math.PI / 180.0) / segs.to(float)
+        let a0 = start_deg * math.PI / 180.0
+
+        let sx = cx + rx * math.cos(a0)
+        let sy = cy + ry * math.sin(a0)
+        if !this.has_cur {
+            this.move_to(sx, sy)
+        } else {
+            this.line_to(sx, sy)
+        }
+
+        let k = (4.0 / 3.0) * math.tan(step_rad / 4.0)
+        let i: uint = 0
+        while i < segs {
+            let t1 = a0 + i.to(float) * step_rad
+            let t2 = t1 + step_rad
+            let c1 = math.cos(t1)
+            let s1 = math.sin(t1)
+            let c2 = math.cos(t2)
+            let s2 = math.sin(t2)
+
+            let x1 = cx + rx * (c1 - k * s1)
+            let y1 = cy + ry * (s1 + k * c1)
+            let x2 = cx + rx * (c2 + k * s2)
+            let y2 = cy + ry * (s2 - k * c2)
+            let x3 = cx + rx * c2
+            let y3 = cy + ry * s2
+            this.curve_to(x1, y1, x2, y2, x3, y3)
+            i++
+        }
+        return this
+    }
+
+    /// Appends a closed rectangle subpath at `(x, y)` with width `w` and height `h`.
+    + fn rect(x: float, y: float, w: float, h: float) Path {
+        if w != w || h != h || w <= 0.0 || h <= 0.0 : return this
+        this.move_to(x, y)
+        this.line_to(x + w, y)
+        this.line_to(x + w, y + h)
+        this.line_to(x, y + h)
+        this.close()
         return this
     }
 
     /// Closes the current subpath back to its starting point.
     + fn close() Path {
         this.segments.append(PathSegment { op: PathOp.close })
+        this.cur_x = this.start_x
+        this.cur_y = this.start_y
         return this
     }
 }
 
 fn clamp01(v: float) float {
-    if v < 0.0 : return 0.0
+    if v != v || v < 0.0 : return 0.0
     if v > 1.0 : return 1.0
     return v
+}
+
+fn sanitize_non_neg(v: float) float {
+    if v != v || v < 0.0 || v > 1e15 : return 0.0
+    return v
+}
+
+fn is_finite_num(v: float) bool {
+    return v == v && v <= 1e15 && v >= -1e15
 }
 
 /// Formats a floating-point number cleanly for PDF content streams (no scientific notation).
@@ -153,6 +339,17 @@ fn write_pdf_num(out: ByteBuffer, v: float) {
 }
 
 fn write_fill_color(out: ByteBuffer, c: Color) {
+    if c.is_cmyk {
+        write_pdf_num(out, clamp01(c.c))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.m))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.y))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.k))
+        out.write(" k\n")
+        return
+    }
     write_pdf_num(out, clamp01(c.r))
     out.write_byte(' ')
     write_pdf_num(out, clamp01(c.g))
@@ -162,6 +359,17 @@ fn write_fill_color(out: ByteBuffer, c: Color) {
 }
 
 fn write_stroke_color(out: ByteBuffer, c: Color) {
+    if c.is_cmyk {
+        write_pdf_num(out, clamp01(c.c))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.m))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.y))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.k))
+        out.write(" K\n")
+        return
+    }
     write_pdf_num(out, clamp01(c.r))
     out.write_byte(' ')
     write_pdf_num(out, clamp01(c.g))
@@ -172,14 +380,24 @@ fn write_stroke_color(out: ByteBuffer, c: Color) {
 
 fn write_dash_pattern(out: ByteBuffer, dash: Array[float], phase: float) {
     if dash.length == 0 : return
+    // PDF forbids dash arrays where all elements are 0 (or negative/NaN)
+    let has_positive = false
+    each dash as d {
+        if d == d && d > 0.0 && d <= 1e15 {
+            has_positive = true
+            break
+        }
+    }
+    if !has_positive : return
+
     out.write_byte('[')
     let i: uint = 0
     while i < dash.length {
         if i > 0 : out.write_byte(' ')
-        write_pdf_num(out, dash[i])
+        write_pdf_num(out, sanitize_non_neg(dash[i]))
         i++
     }
     out.write("] ")
-    write_pdf_num(out, phase)
+    write_pdf_num(out, sanitize_non_neg(phase))
     out.write(" d\n")
 }

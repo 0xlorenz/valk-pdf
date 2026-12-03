@@ -7,7 +7,8 @@ extend Document {
     /// Ensures at least `height` points remain on the current page, breaking to a new page if needed.
     + fn ensure_space(height: float) Page {
         let page = this.current_page()
-        if this.cursor_y + height > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+        let h = sanitize_non_neg(height)
+        if this.cursor_y + h > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
             return this.add_page()
         }
         return page
@@ -15,24 +16,37 @@ extend Document {
 
     /// Advances the flow cursor downward by `pt` points.
     + fn spacer(pt: float) {
-        if pt <= 0.0 : return
+        let p = sanitize_non_neg(pt)
+        if p <= 0.0 : return
         this.current_page()
-        this.cursor_y += pt
+        this.cursor_y += p
     }
 
     /// Draws a horizontal rule across the content width and advances the flow cursor.
     + fn hr(color: Color (Color.hex(0xCBD5E1)), thickness: float (0.75), space_before: float (6.0), space_after: float (6.0)) {
-        let total = space_before + thickness + space_after
+        let thick = sanitize_non_neg(thickness)
+        let sb = sanitize_non_neg(space_before)
+        let sa = sanitize_non_neg(space_after)
+        let total = sb + thick + sa
         let page = this.ensure_space(total)
-        let y = this.cursor_y + space_before + thickness / 2.0
+        let y = this.cursor_y + sb + thick / 2.0
         let x1 = this.content_left()
         let x2 = x1 + this.content_width()
-        page.line(x1, y, x2, y, color, thickness)
+        page.line(x1, y, x2, y, color, thick)
         this.cursor_y += total
     }
 
     /// Adds a heading at `level` (`1` = largest, `2`, `3`, `4`+) and advances the flow cursor.
-    + fn heading(text: String, level: uint (1), color: ?Color (null), align: TextAlign (TextAlign.left)) {
+    ///
+    /// Registers an outline bookmark when `bookmark` is `true`, or when `bookmark` is `null` and
+    /// `this.auto_bookmarks` is enabled.
+    + fn heading(
+        text: String,
+        level: uint (1),
+        color: ?Color (null),
+        align: TextAlign (TextAlign.left),
+        bookmark: ?bool (null)
+    ) {
         let size: float = 11.0
         let space_before: float = 6.0
         let space_after: float = 4.0
@@ -61,18 +75,25 @@ extend Document {
         this.current_page()
         let top_pad = this.cursor_y > this.content_top() + 0.01 ? space_before : 0.0
         let cw = this.content_width()
-        let lines = wrap_text(text, cw, style.font, style.size)
-        let step = style.size * style.line_height
-        let block_h = lines.length.to(float) * step
+        let ranges = Array[TextRange]{}
+        wrap_text_ranges_in(text, cw, style.font, style.size, ranges)
+        let step = style_line_height(style)
+        let block_h = ranges.length.to(float) * step
 
         let page = this.ensure_space(top_pad + block_h + space_after)
         if this.cursor_y <= this.content_top() + 0.01 {
             top_pad = 0.0
         }
         this.cursor_y += top_pad
-        each lines as line {
-            if line.length > 0 {
-                page.text_aligned(this.content_left(), this.cursor_y, cw, line, style)
+
+        let add_bm = bookmark ?? this.auto_bookmarks
+        if add_bm && text.length > 0 {
+            this.bookmark(text, level == 0 ? 1 : level, page.number, this.cursor_y)
+        }
+
+        each ranges as r {
+            if r.length > 0 {
+                page.text_aligned_bytes(this.content_left(), this.cursor_y, cw, r.slice(text), style)
             }
             this.cursor_y += step
         }
@@ -80,27 +101,141 @@ extend Document {
     }
 
     /// Flows wrapped paragraph text across one or more pages, breaking cleanly between lines.
+    ///
+    /// Supports `TextAlign.justify`, `custom_font`, `opacity`, `underline`, `strikethrough`,
+    /// and `char_spacing`.
     + fn paragraph(text: String, style: TextStyle (TextStyle{}), space_after: float (8.0)) {
+        let step = style_line_height(style)
+        if step <= 0.0 : return
         let page = this.current_page()
         let cw = this.content_width()
-        let lines = wrap_text(text, cw, style.font, style.size)
-        let step = style.size * style.line_height
+        let w = LineWrapper.from_style(cw, style)
 
-        each lines as line {
+        while true {
+            let r = w.next(text)
+            if !isset(r) : break
             if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
                 page = this.add_page()
             }
-            if line.length > 0 {
-                page.text_aligned(this.content_left(), this.cursor_y, cw, line, style)
+            if r.length > 0 {
+                let slice = r.slice(text)
+                if style.align == TextAlign.justify && !r.is_paragraph_end {
+                    page.text_justified_bytes(this.content_left(), this.cursor_y, cw, slice, style)
+                } else if style.align == TextAlign.justify {
+                    page.text_bytes(this.content_left(), this.cursor_y, slice, style)
+                } else {
+                    page.text_aligned_bytes(this.content_left(), this.cursor_y, cw, slice, style)
+                }
             }
             this.cursor_y += step
         }
-        this.cursor_y += space_after
+        this.cursor_y += sanitize_non_neg(space_after)
+    }
+
+    /// Flows mixed inline rich-text `spans` across one or more pages with automatic wrapping,
+    /// mixed styling, baseline alignment, justification, and clickable links.
+    + fn rich_paragraph(
+        spans: Array[Span],
+        align: TextAlign (TextAlign.left),
+        line_height: float (1.35),
+        space_after: float (8.0)
+    ) {
+        let page = this.current_page()
+        let cw = this.content_width()
+        let lines = layout_rich_lines(spans, cw, line_height)
+        each lines as line {
+            if this.cursor_y + line.height > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                page = this.add_page()
+            }
+            draw_rich_line(page, this.content_left(), this.cursor_y, cw, line, align)
+            this.cursor_y += line.height
+        }
+        this.cursor_y += sanitize_non_neg(space_after)
+    }
+
+    /// Flows a bulleted (`ordered: false`) or numbered (`ordered: true`) list with hanging indent
+    /// and automatic page breaking.
+    + fn list(
+        items: Array[String],
+        ordered: bool (false),
+        style: TextStyle (TextStyle{}),
+        indent: float (18.0),
+        item_spacing: float (4.0),
+        space_after: float (8.0),
+        bullet: String ("•")
+    ) {
+        let step = style_line_height(style)
+        if items.length == 0 || step <= 0.0 : return
+        let ind = sanitize_non_neg(indent)
+        let ispace = sanitize_non_neg(item_spacing)
+        let page = this.current_page()
+        let x0 = this.content_left()
+        let cw = this.content_width()
+        let text_w = cw - ind
+        if text_w < 10.0 : text_w = 10.0
+
+        let marker_style = TextStyle {
+            font: style.font
+            custom_font: style.custom_font
+            size: style.size
+            color: style.color
+            line_height: style.line_height
+            align: TextAlign.left
+            opacity: style.opacity
+            char_spacing: style.char_spacing
+        }
+
+        let idx: uint = 0
+        while idx < items.length {
+            let item = items[idx]
+            let marker = ordered ? ("" + (idx + 1) + ".") : bullet
+            let w = LineWrapper.from_style(text_w, style)
+            let first_line = true
+            let emitted = false
+
+            while true {
+                let r = w.next(item)
+                if !isset(r) : break
+                emitted = true
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                    page = this.add_page()
+                }
+                if first_line {
+                    page.text(x0, this.cursor_y, marker, marker_style)
+                    first_line = false
+                }
+                if r.length > 0 {
+                    let slice = r.slice(item)
+                    if style.align == TextAlign.justify && !r.is_paragraph_end {
+                        page.text_justified_bytes(x0 + ind, this.cursor_y, text_w, slice, style)
+                    } else if style.align == TextAlign.justify {
+                        page.text_bytes(x0 + ind, this.cursor_y, slice, style)
+                    } else {
+                        page.text_aligned_bytes(x0 + ind, this.cursor_y, text_w, slice, style)
+                    }
+                }
+                this.cursor_y += step
+            }
+
+            if !emitted {
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                    page = this.add_page()
+                }
+                page.text(x0, this.cursor_y, marker, marker_style)
+                this.cursor_y += step
+            }
+
+            if idx + 1 < items.length {
+                this.cursor_y += ispace
+            }
+            idx++
+        }
+        this.cursor_y += sanitize_non_neg(space_after)
     }
 
     /// Places an embedded image in the document flow with automatic page breaking and alignment.
-    + fn image(img: ImageRef, width: float, height: float, align: TextAlign (TextAlign.left), space_after: float (8.0)) {
-        if width <= 0.0 || height <= 0.0 : return
+    + fn image(img: ImageRef, width: float, height: float, align: TextAlign (TextAlign.left), space_after: float (8.0), opacity: float (1.0)) {
+        if !is_finite_num(width) || !is_finite_num(height) || width <= 0.0 || height <= 0.0 : return
         let page = this.ensure_space(height)
         let cw = this.content_width()
         let x = this.content_left()
@@ -109,7 +244,22 @@ extend Document {
         } else if align == TextAlign.right {
             x = x + cw - width
         }
-        page.image(img, x, this.cursor_y, width, height)
-        this.cursor_y += height + space_after
+        page.image(img, x, this.cursor_y, width, height, opacity)
+        this.cursor_y += height + sanitize_non_neg(space_after)
+    }
+
+    /// Places an embedded image scaled proportionally to fit within `(max_width, max_height)`
+    /// in the document flow with automatic page breaking and alignment.
+    + fn image_fit(
+        img: ImageRef,
+        max_width: float,
+        max_height: float,
+        align: TextAlign (TextAlign.left),
+        space_after: float (8.0),
+        opacity: float (1.0)
+    ) {
+        let rw, rh = compute_image_fit(img, max_width, max_height)
+        if rw <= 0.0 || rh <= 0.0 : return
+        this.image(img, rw, rh, align, space_after, opacity)
     }
 }

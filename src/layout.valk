@@ -3,12 +3,15 @@
     left
     center
     right
+    justify
 }
 
 /// Styling options for rendered text.
 + struct TextStyle {
-    /// Standard PDF Type1 font to use.
+    /// Standard PDF Type1 font to use when `custom_font` is `null`.
     + font: Font (Font.helvetica)
+    /// Optional embedded TrueType (`.ttf`) font handle for full Unicode rendering.
+    + custom_font: ?FontRef (null)
     /// Font size in points.
     + size: float (11.0)
     /// Text fill color.
@@ -17,6 +20,404 @@
     + line_height: float (1.35)
     /// Horizontal alignment within the target box.
     + align: TextAlign (TextAlign.left)
+    /// Fill opacity (`0.0..1.0`).
+    + opacity: float (1.0)
+    /// Draws an underline beneath the text.
+    + underline: bool (false)
+    /// Draws a strikethrough line through the text.
+    + strikethrough: bool (false)
+    /// Extra horizontal character spacing (`Tc`) in points.
+    + char_spacing: float (0.0)
+}
+
+/// An inline rich-text run with independent styling and optional link target.
++ struct Span {
+    /// UTF-8 text content of this span.
+    + text: String ("")
+    /// Typography style applied to this span.
+    + style: TextStyle (TextStyle{})
+    /// Optional clickable URI link attached to this span.
+    + link_url: String ("")
+    /// Optional 1-based internal target page number (`0` disables page link).
+    + link_page: uint (0)
+    /// Optional top-down `y` destination on `link_page` in points.
+    + link_y: float (0.0)
+
+    /// Creates a styled rich-text span.
+    + static fn new(text: String, style: TextStyle (TextStyle{})) Span {
+        return Span { text: text, style: style }
+    }
+
+    /// Creates a plain Helvetica span.
+    + static fn plain(text: String, size: float (11.0), color: Color (Color.black())) Span {
+        return Span {
+            text: text
+            style: TextStyle { font: Font.helvetica, size: size, color: color }
+        }
+    }
+
+    /// Creates a bold Helvetica span.
+    + static fn bold(text: String, size: float (11.0), color: Color (Color.black())) Span {
+        return Span {
+            text: text
+            style: TextStyle { font: Font.helvetica_bold, size: size, color: color }
+        }
+    }
+
+    /// Creates an italic/oblique Helvetica span.
+    + static fn italic(text: String, size: float (11.0), color: Color (Color.black())) Span {
+        return Span {
+            text: text
+            style: TextStyle { font: Font.helvetica_oblique, size: size, color: color }
+        }
+    }
+
+    /// Creates a clickable underlined hyperlink span.
+    + static fn link(text: String, url: String, style: ?TextStyle (null)) Span {
+        let s = style ?? TextStyle {
+            font: Font.helvetica
+            size: 11.0
+            color: Color.blue()
+            underline: true
+        }
+        return Span { text: text, style: s, link_url: url }
+    }
+}
+
+/// A byte range referencing a wrapped line inside an input UTF-8 byte slice.
++ struct TextRange {
+    /// Byte offset from the start of the input slice.
+    + start: uint (0)
+    /// Byte length of the line slice.
+    + length: uint (0)
+    /// `true` when this line terminates its paragraph (used to skip justifying the last line).
+    + is_paragraph_end: bool (true)
+
+    /// Returns the zero-copy subslice of `text` covered by this range.
+    + fn slice(text: local &[u8]) local &[u8] {
+        if this.start >= text.length : return text.view(0, 0)
+        let max_len = text.length - this.start
+        let n = this.length <= max_len ? this.length : max_len
+        return text.view(this.start, n)
+    }
+}
+
+/// Measures the rendered width of UTF-8 `text` bytes using all fields of `style`
+/// (including `custom_font` and `char_spacing`).
++ fn measure_text_style_bytes(text: local &[u8], style: TextStyle) float {
+    let cf = style.custom_font
+    if isset(cf) {
+        return cf.measure_text_bytes_spaced(text, style.size, style.char_spacing)
+    }
+    return measure_text_bytes_spaced(text, style.font, style.size, style.char_spacing)
+}
+
+/// Measures the rendered width of `text` using all fields of `style`
+/// (including `custom_font` and `char_spacing`).
++ fn measure_text_style(text: String, style: TextStyle) float {
+    return measure_text_style_bytes(text, style)
+}
+
+fn style_ascent(style: TextStyle) float {
+    let cf = style.custom_font
+    if isset(cf) {
+        return cf.ascent_at(style.size)
+    }
+    return font_ascent(style.font, style.size)
+}
+
+fn style_line_height(style: TextStyle) float {
+    let s = sanitize_font_size(style.size)
+    if s <= 0.0 : return 0.0
+    let lh = (style.line_height == style.line_height && style.line_height > 0.0 && style.line_height < 100.0) ? style.line_height : 1.0
+    return s * lh
+}
+
+/// Reusable, zero-allocation O(n) streaming line wrapper over UTF-8 byte slices.
+///
+/// Call `next(text)` repeatedly with the same `text` slice to obtain each wrapped `TextRange`,
+/// then call `reset()` to reuse the wrapper for another input without allocating.
++ class LineWrapper {
+    max_width: float
+    font: Font
+    size: float
+    custom_font: ?FontRef
+    char_spacing: float
+
+    pos: uint (0)
+    done: bool (false)
+    in_para: bool (false)
+    para_end: uint (0)
+    next_para_pos: uint (0)
+    has_more_after: bool (false)
+
+    /// Creates a `LineWrapper` for a standard Type1 `font` at `size` points.
+    + static fn new(max_width: float, font: Font, size: float, char_spacing: float (0.0)) LineWrapper {
+        return LineWrapper {
+            max_width: max_width
+            font: font
+            size: sanitize_font_size(size)
+            custom_font: null
+            char_spacing: sanitize_char_spacing(char_spacing)
+        }
+    }
+
+    /// Creates a `LineWrapper` configured from a `TextStyle` (including `custom_font` and `char_spacing`).
+    + static fn from_style(max_width: float, style: TextStyle) LineWrapper {
+        return LineWrapper {
+            max_width: max_width
+            font: style.font
+            size: sanitize_font_size(style.size)
+            custom_font: style.custom_font
+            char_spacing: sanitize_char_spacing(style.char_spacing)
+        }
+    }
+
+    /// Resets the cursor so this wrapper can be reused on a new input slice.
+    + fn reset(max_width: ?float (null)) {
+        if isset(max_width) : this.max_width = max_width
+        this.pos = 0
+        this.done = false
+        this.in_para = false
+        this.para_end = 0
+        this.next_para_pos = 0
+        this.has_more_after = false
+    }
+
+    fn glyph_advance_at(text: local &[u8], index: uint) (float, uint, uint) {
+        // Returns (raw_width_pts, glyph_count, byte_step)
+        let s = this.size
+        if s <= 0.0 {
+            let _, step = decode_utf8_at(text, index)
+            return (0.0, 1, step > 0 ? step : 1)
+        }
+        let b0 = text[index]
+        let cf = this.custom_font
+        if isset(cf) {
+            if b0 == '\t' {
+                let sw = cf.glyph_width(cf.glyph_id(' '.to(u32))).to(uint)
+                return ((sw * TAB_SPACES).to(float) * s / 1000.0, TAB_SPACES, 1)
+            }
+            let cp, step = decode_utf8_at(text, index)
+            let w = cf.glyph_width(cf.glyph_id(cp)).to(float) * s / 1000.0
+            return (w, 1, step > 0 ? step : 1)
+        }
+        let win_ansi = font_uses_win_ansi(this.font)
+        if b0 == '\t' {
+            let sw = glyph_width_1000(this.font, ' ').to(uint)
+            return ((sw * TAB_SPACES).to(float) * s / 1000.0, TAB_SPACES, 1)
+        }
+        if !win_ansi || b0 < 0x80 {
+            let w = glyph_width_1000(this.font, b0).to(float) * s / 1000.0
+            return (w, 1, 1)
+        }
+        let cp, step = decode_utf8_at(text, index)
+        let w = glyph_width_1000(this.font, codepoint_to_win_ansi(cp)).to(float) * s / 1000.0
+        return (w, 1, step > 0 ? step : 1)
+    }
+
+    fn measure_span_raw(text: local &[u8], start: uint, end: uint) (float, uint) {
+        let raw_w: float = 0.0
+        let glyphs: uint = 0
+        let i = start
+        while i < end {
+            let gw, gc, step = this.glyph_advance_at(text, i)
+            raw_w += gw
+            glyphs += gc
+            i += step
+        }
+        return (raw_w, glyphs)
+    }
+
+    fn total_width(raw_w: float, glyphs: uint) float {
+        if this.char_spacing != 0.0 && glyphs > 1 {
+            let w = raw_w + this.char_spacing * (glyphs - 1).to(float)
+            return w > 0.0 ? w : 0.0
+        }
+        return raw_w
+    }
+
+    /// Returns the next wrapped line as a `TextRange` into `text`, or `null` when complete.
+    + fn next(text: local &[u8]) ?TextRange {
+        if this.done || text.length == 0 {
+            this.done = true
+            return null
+        }
+
+        if !this.in_para {
+            let p_start = this.pos
+            let len = text.length
+            let nl = p_start
+            while nl < len && text[nl] != '\n' : nl++
+            let p_end = (nl > p_start && text[nl - 1] == '\r') ? nl - 1 : nl
+            let next_pos = nl < len ? nl + 1 : len
+            let more = nl < len
+
+            // Empty paragraph
+            if p_end == p_start {
+                this.pos = next_pos
+                if !more : this.done = true
+                return TextRange { start: p_start, length: 0, is_paragraph_end: true }
+            }
+
+            // Unconstrained width or whole paragraph fits on one line
+            if this.max_width != this.max_width || this.max_width <= 0.0 {
+                this.pos = next_pos
+                if !more : this.done = true
+                return TextRange { start: p_start, length: p_end - p_start, is_paragraph_end: true }
+            }
+            let para_raw, para_glyphs = this.measure_span_raw(text, p_start, p_end)
+            if this.total_width(para_raw, para_glyphs) <= this.max_width {
+                this.pos = next_pos
+                if !more : this.done = true
+                return TextRange { start: p_start, length: p_end - p_start, is_paragraph_end: true }
+            }
+
+            // Paragraph needs wrapping: skip leading whitespace
+            let first = p_start
+            while first < p_end && (text[first] == ' ' || text[first] == '\t') : first++
+            if first >= p_end {
+                // Whitespace-only paragraph wider than max_width: preserve as empty line
+                this.pos = next_pos
+                if !more : this.done = true
+                return TextRange { start: p_start, length: 0, is_paragraph_end: true }
+            }
+
+            this.in_para = true
+            this.pos = first
+            this.para_end = p_end
+            this.next_para_pos = next_pos
+            this.has_more_after = more
+        }
+
+        // Inside a wrapping paragraph: this.pos points at start of a non-whitespace word
+        let word_start = this.pos
+        let word_end = word_start
+        while word_end < this.para_end && text[word_end] != ' ' && text[word_end] != '\t' : word_end++
+        let word_raw, word_glyphs = this.measure_span_raw(text, word_start, word_end)
+
+        // Single word wider than max_width -> split by UTF-8 codepoint in O(word_len)
+        if this.total_width(word_raw, word_glyphs) > this.max_width {
+            let split = word_start
+            let acc_raw: float = 0.0
+            let acc_glyphs: uint = 0
+            while split < word_end {
+                let gw, gc, step = this.glyph_advance_at(text, split)
+                let cand = this.total_width(acc_raw + gw, acc_glyphs + gc)
+                if split > word_start && cand > this.max_width {
+                    break
+                }
+                acc_raw += gw
+                acc_glyphs += gc
+                split += step
+            }
+            if split == word_start {
+                let _, _, step = this.glyph_advance_at(text, word_start)
+                split = word_start + step
+                if split > word_end : split = word_end
+            }
+            let next_i = split
+            if next_i == word_end {
+                while next_i < this.para_end && (text[next_i] == ' ' || text[next_i] == '\t') : next_i++
+            }
+            let is_end = next_i >= this.para_end
+            if is_end {
+                this.in_para = false
+                this.pos = this.next_para_pos
+                if !this.has_more_after : this.done = true
+            } else {
+                this.pos = next_i
+            }
+            return TextRange { start: word_start, length: split - word_start, is_paragraph_end: is_end }
+        }
+
+        // Greedily pack additional words onto this line
+        let line_start = word_start
+        let line_end = word_end
+        let line_raw = word_raw
+        let line_glyphs = word_glyphs
+
+        while true {
+            let sep_start = line_end
+            let sep_end = sep_start
+            while sep_end < this.para_end && (text[sep_end] == ' ' || text[sep_end] == '\t') : sep_end++
+            if sep_end >= this.para_end {
+                this.in_para = false
+                this.pos = this.next_para_pos
+                if !this.has_more_after : this.done = true
+                return TextRange { start: line_start, length: line_end - line_start, is_paragraph_end: true }
+            }
+
+            let nw_start = sep_end
+            let nw_end = nw_start
+            while nw_end < this.para_end && text[nw_end] != ' ' && text[nw_end] != '\t' : nw_end++
+
+            let sep_raw, sep_glyphs = this.measure_span_raw(text, sep_start, sep_end)
+            let nw_raw, nw_glyphs = this.measure_span_raw(text, nw_start, nw_end)
+            let cand_raw = line_raw + sep_raw + nw_raw
+            let cand_glyphs = line_glyphs + sep_glyphs + nw_glyphs
+            if this.total_width(cand_raw, cand_glyphs) <= this.max_width {
+                line_end = nw_end
+                line_raw = cand_raw
+                line_glyphs = cand_glyphs
+            } else {
+                this.pos = nw_start
+                return TextRange { start: line_start, length: line_end - line_start, is_paragraph_end: false }
+            }
+        }
+    }
+}
+
+fn sanitize_char_spacing(cs: float) float {
+    if cs != cs || cs < -1e4 || cs > 1e4 : return 0.0
+    return cs
+}
+
+/// Wraps UTF-8 `text` bytes into `TextRange` entries appended into caller-owned `out`.
+///
+/// Clears `out` before populating so callers can reuse `out` across calls with minimal allocations.
++ fn wrap_text_ranges_in(
+    text: local &[u8],
+    max_width: float,
+    font: Font,
+    size: float,
+    out: Array[TextRange],
+    custom_font: ?FontRef (null),
+    char_spacing: float (0.0)
+) {
+    out.clear()
+    let w = LineWrapper {
+        max_width: max_width
+        font: font
+        size: sanitize_font_size(size)
+        custom_font: custom_font
+        char_spacing: sanitize_char_spacing(char_spacing)
+    }
+    while true {
+        let r = w.next(text)
+        if !isset(r) : break
+        out.append(r)
+    }
+}
+
+/// Wraps UTF-8 `text` bytes into zero-copy `TextRange` slices within `max_width` points.
++ fn wrap_text_ranges(text: local &[u8], max_width: float, font: Font, size: float) Array[TextRange] {
+    let out = Array[TextRange]{}
+    wrap_text_ranges_in(text, max_width, font, size, out)
+    return out
+}
+
+/// Splits `text` into lines that fit within `max_width` points using all fields of `style`.
++ fn wrap_text_style(text: String, max_width: float, style: TextStyle) Array[String] {
+    let lines = Array[String]{}
+    if text.length == 0 : return lines
+    let w = LineWrapper.from_style(max_width, style)
+    while true {
+        let r = w.next(text)
+        if !isset(r) : break
+        lines.append(text.range(r.start, r.length))
+    }
+    return lines
 }
 
 /// Splits `text` into lines that fit within `max_width` points when rendered with `font` at `size`.
@@ -25,127 +426,12 @@
 /// lines by UTF-8 character so text never overflows its container.
 + fn wrap_text(text: String, max_width: float, font: Font, size: float) Array[String] {
     let lines = Array[String]{}
-    if text.length == 0 {
-        return lines
-    }
-    let paragraphs = split_lines(text)
-    each paragraphs as para {
-        if para.length == 0 {
-            lines.append("")
-            continue
-        }
-        if max_width <= 0.0 || measure_text(para, font, size) <= max_width {
-            lines.append(para)
-            continue
-        }
-        let words = split_words(para)
-        let current = ""
-        each words as word {
-            if current.length == 0 {
-                if measure_text(word, font, size) <= max_width {
-                    current = word
-                } else {
-                    let chunks = break_long_word(word, max_width, font, size)
-                    let ci: uint = 0
-                    while ci < chunks.length {
-                        if ci + 1 < chunks.length {
-                            lines.append(chunks[ci])
-                        } else {
-                            current = chunks[ci]
-                        }
-                        ci++
-                    }
-                }
-            } else {
-                let candidate = current + " " + word
-                if measure_text(candidate, font, size) <= max_width {
-                    current = candidate
-                } else {
-                    lines.append(current)
-                    if measure_text(word, font, size) <= max_width {
-                        current = word
-                    } else {
-                        let chunks = break_long_word(word, max_width, font, size)
-                        let ci: uint = 0
-                        while ci < chunks.length {
-                            if ci + 1 < chunks.length {
-                                lines.append(chunks[ci])
-                            } else {
-                                current = chunks[ci]
-                            }
-                            ci++
-                        }
-                    }
-                }
-            }
-        }
-        if current.length > 0 {
-            lines.append(current)
-        }
+    if text.length == 0 : return lines
+    let w = LineWrapper.new(max_width, font, size)
+    while true {
+        let r = w.next(text)
+        if !isset(r) : break
+        lines.append(text.range(r.start, r.length))
     }
     return lines
-}
-
-fn split_lines(text: String) Array[String] {
-    let result = Array[String]{}
-    let start: uint = 0
-    let i: uint = 0
-    let len = text.length
-    while i < len {
-        if text[i] == '\n' {
-            let end = (i > start && text[i - 1] == '\r') ? i - 1 : i
-            result.append(text.range(start, end - start))
-            start = i + 1
-        }
-        i++
-    }
-    let end = (len > start && text[len - 1] == '\r') ? len - 1 : len
-    result.append(text.range(start, end - start))
-    return result
-}
-
-fn split_words(para: String) Array[String] {
-    let words = Array[String]{}
-    let len = para.length
-    let i: uint = 0
-    while i < len {
-        while i < len && (para[i] == ' ' || para[i] == '\t') : i++
-        if i >= len : break
-        let start = i
-        while i < len && para[i] != ' ' && para[i] != '\t' : i++
-        words.append(para.range(start, i - start))
-    }
-    return words
-}
-
-fn break_long_word(word: String, max_width: float, font: Font, size: float) Array[String] {
-    let parts = Array[String]{}
-    let len = word.length
-    let start: uint = 0
-    let i: uint = 0
-    while i < len {
-        let step = utf8_char_len(word, i)
-        let next = i + step
-        let slice = word.range(start, next - start)
-        if next > start && i > start && measure_text(slice, font, size) > max_width {
-            parts.append(word.range(start, i - start))
-            start = i
-        }
-        i = next
-    }
-    if start < len {
-        parts.append(word.range(start, len - start))
-    }
-    return parts
-}
-
-fn utf8_char_len(s: String, index: uint) uint {
-    if index >= s.length : return 0
-    let b = s[index]
-    let step: uint = 1
-    if (b & 0xE0) == 0xC0 : step = 2
-    else if (b & 0xF0) == 0xE0 : step = 3
-    else if (b & 0xF8) == 0xF0 : step = 4
-    if index + step > s.length : return s.length - index
-    return step
 }
