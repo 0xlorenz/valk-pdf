@@ -473,7 +473,7 @@ fn prepare_body_row(
 
     let has_override = options.cell_overrides.has(row_idx)
     if has_override {
-        let overrides = options.cell_overrides.get(row_idx) !? Array[Cell]{}
+        let overrides = options.cell_overrides.get(row_idx) ! Array[Cell]{}
         let col: uint = 0
         let oi: uint = 0
         while col < col_count {

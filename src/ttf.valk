@@ -669,7 +669,7 @@ fn build_tounicode_cmap(font: FontRef) String {
         let j: uint = 0
         while j < chunk {
             let gid = gids[i + j]
-            let cp = font.used_gids.get(gid) !? 0xFFFD
+            let cp = font.used_gids.get(gid) ! 0xFFFD
             out.write_byte('<')
             write_hex_u16(out, gid)
             out.write("> <")
