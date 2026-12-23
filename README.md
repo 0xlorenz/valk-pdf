@@ -110,3 +110,7 @@ All coordinates on `Page` use a **top-left origin** in PDF points (`1 pt = 1/72 
 
 `make test` runs the test suite, `make lint` checks the sources with `--deny-warnings`,
 `make example` generates a sample invoice PDF, and `make docs` regenerates the API docs.
+
+## License
+
+[MIT](LICENSE).
