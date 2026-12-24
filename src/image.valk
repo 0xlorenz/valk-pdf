@@ -41,6 +41,57 @@ class ImageEntry {
     invert_cmyk: bool (false)
     data: String
     alpha: ?String (null)
+    content_hash: u64 (0)
+}
+
+fn compute_image_hash(kind: ImageKind, width: uint, height: uint, channels: u8, data: local &[u8], alpha: ?local &[u8] (null)) u64 {
+    let h: u64 = 0xCBF29CE484222325
+    h = (h ^ kind.to(u64)) * 0x100000001B3
+    h = (h ^ width.to(u64)) * 0x100000001B3
+    h = (h ^ height.to(u64)) * 0x100000001B3
+    h = (h ^ channels.to(u64)) * 0x100000001B3
+    h = (h ^ data.length.to(u64)) * 0x100000001B3
+    // Hash all bytes for small images, or strided sample + length for multi-megabyte images
+    let len = data.length
+    let step: uint = len > 65536 ? (len / 4096) : 1
+    let i: uint = 0
+    while i < len {
+        h = (h ^ data[i].to(u64)) * 0x100000001B3
+        i += step
+    }
+    if isset(alpha) {
+        h = (h ^ alpha.length.to(u64)) * 0x100000001B3
+        let alen = alpha.length
+        let astep: uint = alen > 65536 ? (alen / 4096) : 1
+        let ai: uint = 0
+        while ai < alen {
+            h = (h ^ alpha[ai].to(u64)) * 0x100000001B3
+            ai += astep
+        }
+    }
+    return h
+}
+
+fn slices_equal(a: local &[u8], b: local &[u8]) bool {
+    if a.length != b.length : return false
+    let i: uint = 0
+    while i < a.length {
+        if a[i] != b[i] : return false
+        i++
+    }
+    return true
+}
+
+fn image_entry_matches(entry: ImageEntry, kind: ImageKind, width: uint, height: uint, channels: u8, data: local &[u8], alpha: ?local &[u8] (null)) bool {
+    if entry.kind != kind || entry.width != width || entry.height != height || entry.channels != channels {
+        return false
+    }
+    if !slices_equal(entry.data, data) : return false
+    let ea = entry.alpha
+    if isset(ea) && isset(alpha) {
+        return slices_equal(ea, alpha)
+    }
+    return !isset(ea) && !isset(alpha)
 }
 
 struct JpegInfo {

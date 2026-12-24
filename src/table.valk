@@ -1,3 +1,10 @@
+/// Vertical text alignment within table cells.
++ enum VerticalAlign {
+    top
+    middle
+    bottom
+}
+
 /// Border rendering preset for `TableOptions.border_style`.
 + enum TableBorderStyle {
     /// Draws a full grid around every cell.
@@ -10,7 +17,7 @@
     none
 }
 
-/// Per-cell specification with optional alignment, column span, text style, and background override.
+/// Per-cell specification with optional alignment, column/row span, text style, and background override.
 + struct Cell {
     /// Cell text content.
     + text: String ("")
@@ -18,10 +25,14 @@
     + align: ?TextAlign (null)
     /// Number of columns spanned by this cell (`1` = normal single cell).
     + colspan: uint (1)
+    /// Number of rows spanned by this cell (`1` = normal single cell).
+    + rowspan: uint (1)
     /// Optional text style override (`null` inherits table `cell_style`).
     + style: ?TextStyle (null)
     /// Optional background fill override (`null` inherits row background).
     + bg: ?Color (null)
+    /// Optional vertical alignment override (`null` inherits `TableOptions.cell_valign`).
+    + valign: ?VerticalAlign (null)
 
     /// Creates a `Cell` with optional overrides.
     + static fn new(
@@ -29,28 +40,39 @@
         align: ?TextAlign (null),
         colspan: uint (1),
         style: ?TextStyle (null),
-        bg: ?Color (null)
+        bg: ?Color (null),
+        rowspan: uint (1),
+        valign: ?VerticalAlign (null)
     ) Cell {
         return Cell {
             text: text
             align: align
             colspan: colspan == 0 ? 1 : colspan
+            rowspan: rowspan == 0 ? 1 : rowspan
             style: style
             bg: bg
+            valign: valign
         }
     }
 }
 
 /// Specification for a single table column.
 ///
-/// Set `width > 0` for a fixed width in points, or leave `width == 0` to share remaining table
-/// width proportionally according to `weight`.
+/// Width resolution priority:
+/// 1. Fixed width in points when `width > 0.0`
+/// 2. Percentage of total table width when `percent > 0.0`
+/// 3. Content-fitted width when `auto_width == true`
+/// 4. Remaining width shared proportionally via `weight`
 + struct Column {
     /// Column header label.
     + header: String ("")
-    /// Fixed width in points (`0.0` means proportional via `weight`).
+    /// Fixed width in points (`0.0` means percentage, auto, or proportional via `weight`).
     + width: float (0.0)
-    /// Relative proportional share when `width <= 0.0`.
+    /// Percentage of total table width (`0.0..100.0`; `0.0` disables percentage sizing).
+    + percent: float (0.0)
+    /// Automatically sizes the column to fit its longest header/cell text.
+    + auto_width: bool (false)
+    /// Relative proportional share when `width <= 0.0`, `percent <= 0.0`, and `auto_width == false`.
     + weight: float (1.0)
     /// Horizontal text alignment for cells (and header) in this column.
     + align: TextAlign (TextAlign.left)
@@ -94,6 +116,8 @@
     + cell_padding_x: float (6.0)
     /// Vertical inner cell padding in points.
     + cell_padding_y: float (5.0)
+    /// Default vertical text alignment for body cells (`top`, `middle`, or `bottom`).
+    + cell_valign: VerticalAlign (VerticalAlign.top)
     /// Whether to render the header row.
     + show_header: bool (true)
     /// Whether to repeat the header row automatically at the top of continuation pages.
@@ -122,6 +146,32 @@
             weight: weight
             align: align
         })
+        return this
+    }
+
+    /// Appends a percentage-width column (`percent` in `0.0..100.0` of total table width).
+    + fn column_percent(header: String, percent: float, align: TextAlign (TextAlign.left)) Table {
+        this.options.columns.append(Column {
+            header: header
+            percent: percent
+            align: align
+        })
+        return this
+    }
+
+    /// Appends an auto-width column sized to fit its content.
+    + fn column_auto(header: String, align: TextAlign (TextAlign.left)) Table {
+        this.options.columns.append(Column {
+            header: header
+            auto_width: true
+            align: align
+        })
+        return this
+    }
+
+    /// Sets the default vertical text alignment for body cells.
+    + fn cell_valign(valign: VerticalAlign) Table {
+        this.options.cell_valign = valign
         return this
     }
 
@@ -232,11 +282,14 @@
 struct PreparedCell {
     col_start: uint
     col_span: uint
+    row_span: uint (1)
+    x_offset: float (0.0)
     width: float
     lines: Array[String]
     style: TextStyle
     step: float
     bg: ?Color
+    valign: VerticalAlign (VerticalAlign.top)
 }
 
 class PreparedRow {
@@ -244,6 +297,16 @@ class PreparedRow {
     max_lines: uint (1)
     max_step: float (0.0)
     height: float (0.0)
+}
+
+struct ActiveRowSpan {
+    cell: PreparedCell
+    x: float
+    top_y: float
+    end_row: uint
+    acc_h: float
+    row_bg: ?Color
+    has_drawn_text: bool (false)
 }
 
 extend Document {
@@ -261,15 +324,19 @@ extend Document {
         let page = this.current_page()
         let x0 = this.content_left()
         let req_w = (is_finite_num(options.width) && options.width > 0.0) ? options.width : this.content_width()
-        let widths = compute_column_widths(options.columns, req_w)
-        let actual_w = sum_column_widths(widths)
-
         let pad_x = sanitize_non_neg(options.cell_padding_x)
         let pad_y = sanitize_non_neg(options.cell_padding_y)
         let bw = sanitize_non_neg(options.border_width)
+        let widths = compute_column_widths(options, req_w, pad_x)
+        let actual_w = sum_column_widths(widths)
 
         let header_row = prepare_header_row(options.columns, widths, pad_x, pad_y, options.header_style)
         let header_h = options.show_header ? header_row.height : 0.0
+
+        if table_has_rowspans(options) {
+            this.render_table_with_rowspans(options, page, x0, widths, actual_w, header_row, header_h, pad_x, pad_y, bw)
+            return
+        }
 
         // Wrap row 0 once and reuse it during the body loop (eliminates double wrapping)
         let cached_first: ?PreparedRow = null
@@ -381,32 +448,324 @@ extend Document {
 
         this.cursor_y += sanitize_non_neg(options.space_after)
     }
+
+    fn render_table_with_rowspans(
+        options: TableOptions,
+        start_page: Page,
+        x0: float,
+        widths: Array[float],
+        actual_w: float,
+        header_row: PreparedRow,
+        header_h: float,
+        pad_x: float,
+        pad_y: float,
+        bw: float
+    ) {
+        let col_count = options.columns.length
+        let row_count = options.rows.length
+        let page = start_page
+
+        // Compute x-offsets per column
+        let col_x = Array[float]{}
+        let acc_x: float = 0.0
+        each widths as w {
+            col_x.append(acc_x)
+            acc_x += w
+        }
+
+        // Prepare all body rows accounting for columns occupied by previous rowspans
+        let busy_until = Array[uint]{}
+        let ci: uint = 0
+        while ci < col_count {
+            busy_until.append(0)
+            ci++
+        }
+
+        let rows = Array[PreparedRow]{}
+        let r: uint = 0
+        while r < row_count {
+            let row = prepare_body_row_spanned(options, r, row_count, widths, col_x, col_count, pad_x, pad_y, busy_until)
+            rows.append(row)
+            r++
+        }
+
+        // Ensure every rowspan cell's content height fits within the combined height of its spanned rows
+        r = 0
+        while r < row_count {
+            each rows[r].cells as cell {
+                if cell.row_span > 1 {
+                    let end_r = r + cell.row_span
+                    if end_r > row_count : end_r = row_count
+                    let combined: float = 0.0
+                    let k = r
+                    while k < end_r {
+                        combined += rows[k].height
+                        k++
+                    }
+                    let needed = (cell.lines.length > 0 ? cell.lines.length : 1).to(float) * cell.step + pad_y * 2.0
+                    if needed > combined {
+                        rows[end_r - 1].height += needed - combined
+                    }
+                }
+            }
+            r++
+        }
+
+        if options.show_header {
+            let first_h = row_count > 0 ? rows[0].height : 0.0
+            let avail_full = this.content_bottom() - this.content_top()
+            let needed = header_h + first_h <= avail_full ? (header_h + first_h) : header_h + style_line_height(options.cell_style) + pad_y * 2.0
+            if this.cursor_y + needed > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                page = this.add_page()
+            }
+            draw_prepared_row(
+                page, x0, this.cursor_y, actual_w, header_row, 0, header_row.max_lines,
+                options.header_bg, options.border_color, bw, options.border_style,
+                pad_x, pad_y, true, true, row_count == 0
+            )
+            this.cursor_y += header_h
+        }
+
+        let active = Array[ActiveRowSpan]{}
+        r = 0
+        while r < row_count {
+            let row = rows[r]
+            let bg = (r % 2 == 1) ? options.stripe_bg : options.row_bg
+            let is_last_row = r + 1 == row_count
+            let is_first_on_page = !options.show_header && r == 0
+
+            if this.cursor_y + row.height > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
+                // Flush any active rowspan boxes on the current page before breaking
+                let ai: uint = 0
+                while ai < active.length {
+                    let sp = active[ai]
+                    if sp.acc_h > 0.0 {
+                        draw_single_cell_box(
+                            page, sp.x, sp.top_y, sp.cell.width, sp.acc_h, sp.cell,
+                            sp.row_bg, options.border_color, bw, options.border_style,
+                            pad_x, pad_y, !sp.has_drawn_text
+                        )
+                        sp.has_drawn_text = true
+                        sp.acc_h = 0.0
+                        active[ai] = sp
+                    }
+                    ai++
+                }
+                let bc = options.border_color
+                if options.border_style == TableBorderStyle.outer && isset(bc) && bw > 0.0 {
+                    page.line(x0, this.cursor_y, x0 + actual_w, this.cursor_y, bc, bw)
+                }
+                page = this.add_page()
+                if options.show_header && options.repeat_header {
+                    draw_prepared_row(
+                        page, x0, this.cursor_y, actual_w, header_row, 0, header_row.max_lines,
+                        options.header_bg, options.border_color, bw, options.border_style,
+                        pad_x, pad_y, true, true, false
+                    )
+                    this.cursor_y += header_h
+                } else {
+                    is_first_on_page = true
+                }
+                // Reset top_y of continuing active rowspans to the new page cursor
+                ai = 0
+                while ai < active.length {
+                    let sp = active[ai]
+                    sp.top_y = this.cursor_y
+                    active[ai] = sp
+                    ai++
+                }
+            }
+
+            let y0 = this.cursor_y
+
+            // Register new rowspan cells starting on row r, and draw normal single-row cells
+            each row.cells as cell {
+                let cx = x0 + cell.x_offset
+                if cell.row_span > 1 {
+                    let end_r = r + cell.row_span
+                    if end_r > row_count : end_r = row_count
+                    active.append(ActiveRowSpan {
+                        cell: cell
+                        x: cx
+                        top_y: y0
+                        end_row: end_r
+                        acc_h: 0.0
+                        row_bg: bg
+                    })
+                } else {
+                    draw_single_cell_box(
+                        page, cx, y0, cell.width, row.height, cell,
+                        bg, options.border_color, bw, options.border_style,
+                        pad_x, pad_y, true
+                    )
+                }
+            }
+
+            // Outer borders for non-full border styles
+            let bc = options.border_color
+            if isset(bc) && bw > 0.0 {
+                if options.border_style == TableBorderStyle.outer {
+                    page.line(x0, y0, x0, y0 + row.height, bc, bw)
+                    page.line(x0 + actual_w, y0, x0 + actual_w, y0 + row.height, bc, bw)
+                    if is_first_on_page : page.line(x0, y0, x0 + actual_w, y0, bc, bw)
+                    if is_last_row : page.line(x0, y0 + row.height, x0 + actual_w, y0 + row.height, bc, bw)
+                } else if options.border_style == TableBorderStyle.horizontal {
+                    if is_first_on_page : page.line(x0, y0, x0 + actual_w, y0, bc, bw)
+                    if is_last_row : page.line(x0, y0 + row.height, x0 + actual_w, y0 + row.height, bc, bw)
+                }
+            }
+
+            // Advance active rowspans and render completed ones over their full combined height
+            let next_active = Array[ActiveRowSpan]{}
+            each active as sp {
+                let cur = sp
+                cur.acc_h += row.height
+                if r + 1 >= cur.end_row {
+                    draw_single_cell_box(
+                        page, cur.x, cur.top_y, cur.cell.width, cur.acc_h, cur.cell,
+                        cur.row_bg, options.border_color, bw, options.border_style,
+                        pad_x, pad_y, !cur.has_drawn_text
+                    )
+                } else {
+                    next_active.append(cur)
+                }
+            }
+            active = next_active
+
+            this.cursor_y += row.height
+            r++
+        }
+
+        this.cursor_y += sanitize_non_neg(options.space_after)
+    }
 }
 
-fn compute_column_widths(columns: Array[Column], total_width: float) Array[float] {
-    let widths = Array[float]{}
-    let fixed_sum: float = 0.0
-    let weight_sum: float = 0.0
-    each columns as col {
-        if is_finite_num(col.width) && col.width > 0.0 {
-            fixed_sum += col.width
-        } else {
-            let w = (is_finite_num(col.weight) && col.weight > 0.0) ? col.weight : 1.0
-            weight_sum += w
+fn table_has_rowspans(options: TableOptions) bool {
+    let keys = options.cell_overrides.keys()
+    each keys as k {
+        let cells = options.cell_overrides.get(k) ! Array[Cell]{}
+        each cells as c {
+            if c.rowspan > 1 : return true
         }
     }
-    let remaining = total_width - fixed_sum
-    if remaining < 0.0 : remaining = 0.0
+    return false
+}
 
-    each columns as col {
+fn compute_column_widths(options: TableOptions, total_width: float, pad_x: float) Array[float] {
+    let columns = options.columns
+    let n = columns.length
+    let widths = Array[float]{}
+    let is_auto = Array[bool]{}
+    let fixed_pct_sum: float = 0.0
+    let auto_sum: float = 0.0
+    let weight_sum: float = 0.0
+
+    let c: uint = 0
+    while c < n {
+        let col = columns[c]
         if is_finite_num(col.width) && col.width > 0.0 {
             widths.append(col.width)
+            is_auto.append(false)
+            fixed_pct_sum += col.width
+        } else if is_finite_num(col.percent) && col.percent > 0.0 {
+            let pct = col.percent > 100.0 ? 100.0 : col.percent
+            let w = total_width * (pct / 100.0)
+            widths.append(w)
+            is_auto.append(false)
+            fixed_pct_sum += w
+        } else if col.auto_width {
+            let aw = measure_auto_column_width(options, c, pad_x)
+            widths.append(aw)
+            is_auto.append(true)
+            auto_sum += aw
         } else {
-            let w = (is_finite_num(col.weight) && col.weight > 0.0) ? col.weight : 1.0
-            widths.append(weight_sum > 0.0 ? remaining * (w / weight_sum) : 0.0)
+            let wt = (is_finite_num(col.weight) && col.weight > 0.0) ? col.weight : 1.0
+            widths.append(-wt) // negative sentinel marks proportional weight
+            is_auto.append(false)
+            weight_sum += wt
+        }
+        c++
+    }
+
+    // If auto columns exceed available space, shrink auto columns proportionally to fit
+    let avail_for_auto = total_width - fixed_pct_sum
+    if auto_sum > 0.0 && avail_for_auto > 0.0 && auto_sum > avail_for_auto {
+        let scale = avail_for_auto / auto_sum
+        auto_sum = 0.0
+        c = 0
+        while c < n {
+            if is_auto[c] {
+                widths[c] = widths[c] * scale
+                auto_sum += widths[c]
+            }
+            c++
         }
     }
+
+    let remaining = total_width - fixed_pct_sum - auto_sum
+    if remaining < 0.0 : remaining = 0.0
+
+    c = 0
+    while c < n {
+        if widths[c] < 0.0 {
+            let wt = -widths[c]
+            widths[c] = weight_sum > 0.0 ? remaining * (wt / weight_sum) : 0.0
+        }
+        c++
+    }
     return widths
+}
+
+fn measure_auto_column_width(options: TableOptions, col_idx: uint, pad_x: float) float {
+    let max_w: float = 0.0
+    if options.show_header && col_idx < options.columns.length {
+        let hw = measure_max_line_width(options.columns[col_idx].header, options.header_style)
+        if hw > max_w : max_w = hw
+    }
+    let r: uint = 0
+    while r < options.rows.length {
+        if options.cell_overrides.has(r) {
+            let ovs = options.cell_overrides.get(r) ! Array[Cell]{}
+            let col: uint = 0
+            each ovs as cell {
+                let span = cell.colspan == 0 ? 1 : cell.colspan
+                if col == col_idx && span == 1 {
+                    let st = cell.style ?? options.cell_style
+                    let cw = measure_max_line_width(cell.text, st)
+                    if cw > max_w : max_w = cw
+                    break
+                }
+                col += span
+            }
+        } else {
+            let raw_row = options.rows[r]
+            if col_idx < raw_row.length {
+                let cw = measure_max_line_width(raw_row[col_idx], options.cell_style)
+                if cw > max_w : max_w = cw
+            }
+        }
+        r++
+    }
+    let total = max_w + pad_x * 2.0 + 2.0
+    return total < 24.0 ? 24.0 : total
+}
+
+fn measure_max_line_width(text: String, style: TextStyle) float {
+    if text.length == 0 : return 0.0
+    let best: float = 0.0
+    let len = text.length
+    let i: uint = 0
+    while i < len {
+        let start = i
+        while i < len && text[i] != '\n' : i++
+        let end = (i > start && text[i - 1] == '\r') ? i - 1 : i
+        if end > start {
+            let w = measure_text_style_bytes(text.view(start, end - start), style)
+            if w > best : best = w
+        }
+        if i < len : i++
+    }
+    return best
 }
 
 fn sum_column_widths(widths: Array[float]) float {
@@ -510,11 +869,13 @@ fn prepare_body_row(
             row.cells.append(PreparedCell {
                 col_start: col
                 col_span: span
+                row_span: 1
                 width: span_w
                 lines: lines
                 style: cell_style
                 step: step
                 bg: cell.bg
+                valign: cell.valign ?? options.cell_valign
             })
             col += span
             oi++
@@ -545,11 +906,13 @@ fn prepare_body_row(
             row.cells.append(PreparedCell {
                 col_start: c
                 col_span: 1
+                row_span: 1
                 width: col_w
                 lines: lines
                 style: cell_style
                 step: base_step
                 bg: null
+                valign: options.cell_valign
             })
             c++
         }
@@ -558,6 +921,178 @@ fn prepare_body_row(
     row.max_lines = max_lines
     row.height = max_content_h + pad_y * 2.0
     return row
+}
+
+fn prepare_body_row_spanned(
+    options: TableOptions,
+    row_idx: uint,
+    row_count: uint,
+    widths: Array[float],
+    col_x: Array[float],
+    col_count: uint,
+    pad_x: float,
+    pad_y: float,
+    busy_until: Array[uint]
+) PreparedRow {
+    let row = PreparedRow{}
+    let base_style = options.cell_style
+    let base_step = style_line_height(base_style)
+    row.max_step = base_step
+    let max_lines: uint = 1
+    let max_content_h: float = base_step
+
+    let has_override = options.cell_overrides.has(row_idx)
+    let overrides = has_override ? (options.cell_overrides.get(row_idx) ! Array[Cell]{}) : Array[Cell]{}
+    let raw_row = options.rows[row_idx]
+
+    let col: uint = 0
+    let src_i: uint = 0
+    while col < col_count {
+        if busy_until[col] > row_idx {
+            col++
+            continue
+        }
+
+        let cell = Cell {}
+        if has_override {
+            if src_i < overrides.length : cell = overrides[src_i]
+        } else {
+            if src_i < raw_row.length : cell.text = raw_row[src_i]
+        }
+
+        let cspan = cell.colspan == 0 ? 1 : cell.colspan
+        if col + cspan > col_count : cspan = col_count - col
+        // Do not overlap columns already occupied by an active rowspan
+        let s: uint = 0
+        while s < cspan {
+            if busy_until[col + s] > row_idx {
+                cspan = s
+                break
+            }
+            s++
+        }
+        if cspan == 0 : cspan = 1
+
+        let rspan = cell.rowspan == 0 ? 1 : cell.rowspan
+        if row_idx + rspan > row_count : rspan = row_count - row_idx
+        if rspan > 1 {
+            s = 0
+            while s < cspan {
+                busy_until[col + s] = row_idx + rspan
+                s++
+            }
+        }
+
+        let span_w: float = 0.0
+        s = 0
+        while s < cspan {
+            span_w += widths[col + s]
+            s++
+        }
+
+        let raw_style = cell.style ?? base_style
+        let align = cell.align ?? options.columns[col].align
+        let cell_style = TextStyle {
+            font: raw_style.font
+            custom_font: raw_style.custom_font
+            size: raw_style.size
+            color: raw_style.color
+            line_height: raw_style.line_height
+            align: align
+            opacity: raw_style.opacity
+            underline: raw_style.underline
+            strikethrough: raw_style.strikethrough
+            char_spacing: raw_style.char_spacing
+            kerning: raw_style.kerning
+        }
+        let step = style_line_height(cell_style)
+        if step > row.max_step : row.max_step = step
+        let inner_w = span_w - pad_x * 2.0
+        let lines = wrap_text_style(cell.text, inner_w > 0.0 ? inner_w : 1.0, cell_style)
+        if rspan == 1 {
+            if lines.length > max_lines : max_lines = lines.length
+            let ch = (lines.length > 0 ? lines.length : 1).to(float) * step
+            if ch > max_content_h : max_content_h = ch
+        }
+        row.cells.append(PreparedCell {
+            col_start: col
+            col_span: cspan
+            row_span: rspan
+            x_offset: col_x[col]
+            width: span_w
+            lines: lines
+            style: cell_style
+            step: step
+            bg: cell.bg
+            valign: cell.valign ?? options.cell_valign
+        })
+        col += cspan
+        src_i++
+    }
+
+    row.max_lines = max_lines
+    row.height = max_content_h + pad_y * 2.0
+    return row
+}
+
+fn draw_single_cell_box(
+    page: Page,
+    cx: float,
+    y0: float,
+    cell_w: float,
+    cell_h: float,
+    cell: PreparedCell,
+    fallback_bg: ?Color,
+    border_color: ?Color,
+    border_width: float,
+    border_style: TableBorderStyle,
+    pad_x: float,
+    pad_y: float,
+    draw_text: bool
+) {
+    let fill = cell.bg ?? fallback_bg
+    if isset(fill) {
+        page.filled_rect(cx, y0, cell_w, cell_h, fill)
+    }
+    if draw_text && cell.lines.length > 0 {
+        let inner_w = cell_w - pad_x * 2.0
+        let box_w = inner_w > 0.0 ? inner_w : 1.0
+        let text_h = cell.lines.length.to(float) * cell.step
+        let ty = compute_valign_y(y0, cell_h, text_h, pad_y, cell.valign)
+        let li: uint = 0
+        while li < cell.lines.length {
+            let line = cell.lines[li]
+            if line.length > 0 {
+                if cell.style.align == TextAlign.justify && li + 1 < cell.lines.length {
+                    page.text_justified(cx + pad_x, ty, box_w, line, cell.style)
+                } else if cell.style.align == TextAlign.justify {
+                    page.text(cx + pad_x, ty, line, cell.style)
+                } else {
+                    page.text_aligned(cx + pad_x, ty, box_w, line, cell.style)
+                }
+            }
+            ty += cell.step
+            li++
+        }
+    }
+    if isset(border_color) && border_width > 0.0 {
+        if border_style == TableBorderStyle.full {
+            page.stroked_rect(cx, y0, cell_w, cell_h, border_color, border_width)
+        } else if border_style == TableBorderStyle.horizontal {
+            page.line(cx, y0 + cell_h, cx + cell_w, y0 + cell_h, border_color, border_width)
+        }
+    }
+}
+
+fn compute_valign_y(y0: float, box_h: float, text_h: float, pad_y: float, valign: VerticalAlign) float {
+    let avail = box_h - pad_y * 2.0
+    if avail <= text_h || valign == VerticalAlign.top {
+        return y0 + pad_y
+    }
+    if valign == VerticalAlign.middle {
+        return y0 + pad_y + (avail - text_h) / 2.0
+    }
+    return y0 + box_h - pad_y - text_h
 }
 
 fn draw_prepared_row(
@@ -596,7 +1131,13 @@ fn draw_prepared_row(
 
         let inner_w = cell.width - pad_x * 2.0
         let box_w = inner_w > 0.0 ? inner_w : 1.0
-        let ty = y0 + pad_y
+        let visible_lines: uint = 0
+        if line_end > line_start && cell.lines.length > line_start {
+            let actual_end = line_end < cell.lines.length ? line_end : cell.lines.length
+            visible_lines = actual_end - line_start
+        }
+        let text_h = visible_lines.to(float) * cell.step
+        let ty = compute_valign_y(y0, row_h, text_h, pad_y, cell.valign)
         let li = line_start
         while li < line_end && li < cell.lines.length {
             let line = cell.lines[li]

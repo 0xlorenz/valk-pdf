@@ -57,6 +57,21 @@ use valk.math
         return PageSize { width: 792.0, height: 1224.0 }
     }
 
+    /// ISO B4 (`708.66 x 1000.63 pt`, `250 x 353 mm`).
+    + static fn b4() PageSize {
+        return PageSize { width: 708.66, height: 1000.63 }
+    }
+
+    /// ISO B5 (`498.90 x 708.66 pt`, `176 x 250 mm`).
+    + static fn b5() PageSize {
+        return PageSize { width: 498.90, height: 708.66 }
+    }
+
+    /// US Executive (`522 x 756 pt`, `7.25 x 10.5 in`).
+    + static fn executive() PageSize {
+        return PageSize { width: 522.0, height: 756.0 }
+    }
+
     /// Custom page dimensions in points.
     + static fn custom(width: float, height: float) PageSize {
         return PageSize { width: width, height: height }
@@ -99,13 +114,16 @@ struct ExtGStateEntry {
     stroke_opacity: float
 }
 
-enum LinkKind : u8 {
-    uri (0)
-    page (1)
+enum AnnotKind : u8 {
+    link_uri (0)
+    link_page (1)
+    link_dest (2)
+    text_note (3)
+    highlight (4)
 }
 
-struct LinkAnnotation {
-    kind: LinkKind
+struct PageAnnotation {
+    kind: AnnotKind
     x: float
     y: float
     w: float
@@ -113,6 +131,17 @@ struct LinkAnnotation {
     url: String ("")
     target_page: uint (0)
     target_y: float (0.0)
+    dest_name: String ("")
+    contents: String ("")
+    title: String ("")
+    color: Color (Color.hex(0xFACC15))
+    open: bool (false)
+}
+
+fn sanitize_rotation(degrees: uint) uint {
+    let r = degrees % 360
+    if r == 90 || r == 180 || r == 270 : return r
+    return 0
 }
 
 // Bezier approximation factor for a 90-degree circular arc: 4 * (sqrt(2) - 1) / 3
@@ -134,23 +163,36 @@ fn sanitize_page_dim(v: float, fallback: float) float {
     ~ height: float
     /// 1-based page number within the document.
     ~ number: uint
+    /// Page display rotation in clockwise degrees (`0`, `90`, `180`, or `270`).
+    ~ rotation: uint (0)
 
     stream: ByteBuffer
     used_fonts: [bool x 14] ({ false... })
     used_custom_fonts: Array[uint] (.{})
     used_images: Array[uint] (.{})
     ext_gstates: Array[ExtGStateEntry] (.{})
-    annotations: Array[LinkAnnotation] (.{})
+    shadings: Array[ShadingEntry] (.{})
+    annotations: Array[PageAnnotation] (.{})
     gs_id_offset: uint (0)
+    sh_id_offset: uint (0)
 
-    static fn new(size: PageSize, number: uint, gs_id_offset: uint (0)) Page {
+    static fn new(size: PageSize, number: uint, gs_id_offset: uint (0), sh_id_offset: uint (0), rotation: uint (0)) Page {
         return Page {
             width: sanitize_page_dim(size.width, 595.28)
             height: sanitize_page_dim(size.height, 841.89)
             number: number
+            rotation: sanitize_rotation(rotation)
             stream: ByteBuffer.new(512)
             gs_id_offset: gs_id_offset
+            sh_id_offset: sh_id_offset
         }
+    }
+
+    /// Sets the PDF `/Rotate` display angle in clockwise degrees (`0`, `90`, `180`, or `270`).
+    ///
+    /// Invalid values are normalized to `0`.
+    + fn set_rotation(degrees: uint) {
+        this.rotation = sanitize_rotation(degrees)
     }
 
     fn pdf_y(y: float) float {
@@ -300,13 +342,13 @@ fn sanitize_page_dim(v: float, fallback: float) float {
         this.stream.write(even_odd ? "W* n\n" : "W n\n")
     }
 
-    // ---- Link Annotations ----
+    // ---- Link & Note Annotations ----
 
     /// Adds a clickable URI hyperlink annotation over rectangle `(x, y, w, h)`.
     + fn link(x: float, y: float, w: float, h: float, url: String) {
         if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 || url.length == 0 : return
-        this.annotations.append(LinkAnnotation {
-            kind: LinkKind.uri
+        this.annotations.append(PageAnnotation {
+            kind: AnnotKind.link_uri
             x: x
             y: y
             w: w
@@ -318,8 +360,8 @@ fn sanitize_page_dim(v: float, fallback: float) float {
     /// Adds an internal clickable link over `(x, y, w, h)` jumping to 1-based `target_page` at `target_y`.
     + fn page_link(x: float, y: float, w: float, h: float, target_page: uint, target_y: float (0.0)) {
         if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 || target_page == 0 : return
-        this.annotations.append(LinkAnnotation {
-            kind: LinkKind.page
+        this.annotations.append(PageAnnotation {
+            kind: AnnotKind.link_page
             x: x
             y: y
             w: w
@@ -327,6 +369,85 @@ fn sanitize_page_dim(v: float, fallback: float) float {
             target_page: target_page
             target_y: target_y
         })
+    }
+
+    /// Adds an internal clickable link over `(x, y, w, h)` jumping to a named destination
+    /// registered via `Document.add_destination(name, ...)`.
+    + fn dest_link(x: float, y: float, w: float, h: float, dest_name: String) {
+        if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 || dest_name.length == 0 : return
+        this.annotations.append(PageAnnotation {
+            kind: AnnotKind.link_dest
+            x: x
+            y: y
+            w: w
+            h: h
+            dest_name: dest_name
+        })
+    }
+
+    /// Adds a PDF sticky-note text annotation (`/Subtype /Text`) at `(x, y)`.
+    + fn note(
+        x: float,
+        y: float,
+        contents: String,
+        title: String (""),
+        color: Color (Color.hex(0xFACC15)),
+        open: bool (false)
+    ) {
+        if contents.length == 0 : return
+        this.annotations.append(PageAnnotation {
+            kind: AnnotKind.text_note
+            x: x
+            y: y
+            w: 20.0
+            h: 20.0
+            contents: contents
+            title: title
+            color: color
+            open: open
+        })
+    }
+
+    /// Adds a PDF highlight markup annotation (`/Subtype /Highlight`) over `(x, y, w, h)`.
+    + fn highlight(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        color: Color (Color.hex(0xFEF08A)),
+        contents: String ("")
+    ) {
+        if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 : return
+        this.annotations.append(PageAnnotation {
+            kind: AnnotKind.highlight
+            x: x
+            y: y
+            w: w
+            h: h
+            contents: contents
+            color: color
+        })
+    }
+
+    /// Renders a centered, rotated semi-transparent watermark across this page.
+    + fn watermark(text: String, options: WatermarkOptions (WatermarkOptions{})) {
+        let size = sanitize_font_size(options.size)
+        if text.length == 0 || size <= 0.0 : return
+        let style = TextStyle {
+            font: options.font
+            custom_font: options.custom_font
+            size: size
+            color: options.color
+            opacity: options.opacity
+        }
+        let tw = measure_text_style_bytes(text, style)
+        let asc = style_ascent(style)
+        let cx = this.width / 2.0
+        let cy = this.height / 2.0
+        this.save()
+        this.rotate(options.angle, cx, cy)
+        this.draw_text_at_baseline(cx - tw / 2.0, cy + asc / 2.0, text, style, size, 0.0, tw)
+        this.restore()
     }
 
     // ---- Text Drawing ----
@@ -388,10 +509,9 @@ fn sanitize_page_dim(v: float, fallback: float) float {
 
         if isset(cf) {
             if word_spacing > 0.0001 {
-                this.write_type0_justified_tj(out, cf, text, size, word_spacing)
+                this.write_type0_justified_tj(out, cf, text, size, word_spacing, style.kerning)
             } else {
-                cf.write_pdf_hex_string(out, text)
-                out.write(" Tj\n")
+                cf.write_pdf_show_text(out, text, style.kerning)
             }
         } else {
             write_pdf_type1_string(out, text, font_uses_win_ansi(style.font))
@@ -436,10 +556,13 @@ fn sanitize_page_dim(v: float, fallback: float) float {
         out.write("Q\n")
     }
 
-    fn write_type0_justified_tj(out: ByteBuffer, cf: FontRef, text: local &[u8], size: float, word_spacing: float) {
+    fn write_type0_justified_tj(out: ByteBuffer, cf: FontRef, text: local &[u8], size: float, word_spacing: float, use_kerning: bool (true)) {
         // PDF `Tw` does not affect 2-byte Identity-H fonts, so use TJ array with negative kerning
         let adj = -(word_spacing * 1000.0 / size)
         let space_gid = cf.glyph_id(' '.to(u32))
+        let do_kern = use_kerning && cf.has_kerning()
+        let prev_gid: u16 = 0
+        let has_prev = false
         out.write("[<")
         let len = text.length
         let i: uint = 0
@@ -451,6 +574,8 @@ fn sanitize_page_dim(v: float, fallback: float) float {
                 out.write("> ")
                 write_pdf_num(out, adj)
                 out.write(" <")
+                prev_gid = space_gid
+                has_prev = true
                 i++
                 continue
             }
@@ -461,13 +586,25 @@ fn sanitize_page_dim(v: float, fallback: float) float {
                     write_hex_u16(out, space_gid)
                     t++
                 }
+                prev_gid = space_gid
+                has_prev = true
                 i++
                 continue
             }
             let cp, step = decode_utf8_at(text, i)
             let gid = cf.glyph_id(cp)
             cf.record_glyph(gid, cp)
+            if do_kern && has_prev {
+                let k = cf.kerning(prev_gid, gid)
+                if k != 0 {
+                    out.write("> ")
+                    out.write_int_ascii((-k).to(int))
+                    out.write(" <")
+                }
+            }
             write_hex_u16(out, gid)
+            prev_gid = gid
+            has_prev = true
             i += step
         }
         out.write(">] TJ\n")
@@ -761,6 +898,115 @@ fn sanitize_page_dim(v: float, fallback: float) float {
         out.write("Q\n")
     }
 
+    // ---- Gradients (PDF Type 2 Axial & Type 3 Radial Shading) ----
+
+    fn register_linear_shading(g: LinearGradient) ?uint {
+        if g.stops.length < 2 : return null
+        if !is_finite_num(g.x1) || !is_finite_num(g.y1) || !is_finite_num(g.x2) || !is_finite_num(g.y2) : return null
+        let id = this.sh_id_offset + this.shadings.length + 1
+        let is_cmyk = g.stops[0].color.is_cmyk
+        let copied = Array[ColorStop]{}
+        each g.stops as st {
+            copied.append(ColorStop { offset: clamp01(st.offset), color: st.color })
+        }
+        this.shadings.append(ShadingEntry {
+            id: id
+            kind: ShadingKind.linear
+            x1: g.x1
+            y1: this.pdf_y(g.y1)
+            x2: g.x2
+            y2: this.pdf_y(g.y2)
+            stops: copied
+            extend_start: g.extend_start
+            extend_end: g.extend_end
+            is_cmyk: is_cmyk
+        })
+        return id
+    }
+
+    fn register_radial_shading(g: RadialGradient) ?uint {
+        if g.stops.length < 2 : return null
+        if !is_finite_num(g.x1) || !is_finite_num(g.y1) || !is_finite_num(g.x2) || !is_finite_num(g.y2) : return null
+        let id = this.sh_id_offset + this.shadings.length + 1
+        let is_cmyk = g.stops[0].color.is_cmyk
+        let copied = Array[ColorStop]{}
+        each g.stops as st {
+            copied.append(ColorStop { offset: clamp01(st.offset), color: st.color })
+        }
+        this.shadings.append(ShadingEntry {
+            id: id
+            kind: ShadingKind.radial
+            x1: g.x1
+            y1: this.pdf_y(g.y1)
+            r1: sanitize_non_neg(g.r1)
+            x2: g.x2
+            y2: this.pdf_y(g.y2)
+            r2: sanitize_non_neg(g.r2)
+            stops: copied
+            extend_start: g.extend_start
+            extend_end: g.extend_end
+            is_cmyk: is_cmyk
+        })
+        return id
+    }
+
+    fn emit_shading_paint(sh_id: uint, opacity: float) {
+        let out = this.stream
+        let gs = this.ensure_opacity_state(opacity, opacity)
+        if isset(gs) {
+            out.write("/GS")
+            out.write_uint_ascii(gs)
+            out.write(" gs\n")
+        }
+        out.write("/Sh")
+        out.write_uint_ascii(sh_id)
+        out.write(" sh\n")
+    }
+
+    /// Fills rectangle `(x, y, w, h)` with a linear gradient.
+    + fn fill_linear_gradient(x: float, y: float, w: float, h: float, gradient: LinearGradient, opacity: float (1.0)) {
+        if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 : return
+        let sh_id = this.register_linear_shading(gradient)
+        if !isset(sh_id) : return
+        this.save()
+        this.clip_rect(x, y, w, h)
+        this.emit_shading_paint(sh_id, opacity)
+        this.restore()
+    }
+
+    /// Fills rectangle `(x, y, w, h)` with a radial gradient.
+    + fn fill_radial_gradient(x: float, y: float, w: float, h: float, gradient: RadialGradient, opacity: float (1.0)) {
+        if !is_finite_num(w) || !is_finite_num(h) || w <= 0.0 || h <= 0.0 : return
+        let sh_id = this.register_radial_shading(gradient)
+        if !isset(sh_id) : return
+        this.save()
+        this.clip_rect(x, y, w, h)
+        this.emit_shading_paint(sh_id, opacity)
+        this.restore()
+    }
+
+    /// Fills custom vector `Path` with a linear gradient.
+    + fn fill_path_linear_gradient(p: Path, gradient: LinearGradient, even_odd: bool (false), opacity: float (1.0)) {
+        if p.segments.length == 0 : return
+        let sh_id = this.register_linear_shading(gradient)
+        if !isset(sh_id) : return
+        this.save()
+        this.clip_path(p, even_odd)
+        this.emit_shading_paint(sh_id, opacity)
+        this.restore()
+    }
+
+    /// Fills custom vector `Path` with a radial gradient.
+    + fn fill_path_radial_gradient(p: Path, gradient: RadialGradient, even_odd: bool (false), opacity: float (1.0)) {
+        if p.segments.length == 0 : return
+        let sh_id = this.register_radial_shading(gradient)
+        if !isset(sh_id) : return
+        this.save()
+        this.clip_path(p, even_odd)
+        this.emit_shading_paint(sh_id, opacity)
+        this.restore()
+    }
+
     // ---- Images ----
 
     /// Draws an embedded image at top-left `(x, y)` scaled to `width` by `height` points.
@@ -809,6 +1055,33 @@ fn sanitize_page_dim(v: float, fallback: float) float {
         }
         this.image(img, dx, y, rw, rh, opacity)
         return (rw, rh)
+    }
+
+    /// Draws an embedded image scaled proportionally to cover `(x, y, width, height)` completely,
+    /// cropping overflow cleanly with a clipping rectangle.
+    + fn image_cover(
+        img: ImageRef,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        opacity: float (1.0)
+    ) {
+        if !is_finite_num(width) || !is_finite_num(height) || width <= 0.0 || height <= 0.0 : return
+        if img.width == 0 || img.height == 0 : return
+        let iw = img.width.to(float)
+        let ih = img.height.to(float)
+        let sx = width / iw
+        let sy = height / ih
+        let scale = sx > sy ? sx : sy
+        let rw = iw * scale
+        let rh = ih * scale
+        let dx = x + (width - rw) / 2.0
+        let dy = y + (height - rh) / 2.0
+        this.save()
+        this.clip_rect(x, y, width, height)
+        this.image(img, dx, dy, rw, rh, opacity)
+        this.restore()
     }
 
     // ---- Stream Emitters ----
@@ -881,6 +1154,10 @@ fn sanitize_page_dim(v: float, fallback: float) float {
                 out.write_uint_ascii(style.line_join.to(uint))
                 out.write(" j\n")
             }
+            if is_finite_num(style.miter_limit) && style.miter_limit > 0.0 {
+                write_pdf_num(out, style.miter_limit)
+                out.write(" M\n")
+            }
             write_dash_pattern(out, style.dash, style.dash_phase)
         }
     }
@@ -929,6 +1206,8 @@ struct RichSeg {
     link_url: String
     link_page: uint
     link_y: float
+    link_dest: String
+    bg_color: ?Color
 }
 
 class RichLine {
@@ -995,6 +1274,8 @@ fn layout_rich_lines(spans: Array[Span], max_width: float, line_height: float) A
                     link_url: span.link_url
                     link_page: span.link_page
                     link_y: span.link_y
+                    link_dest: span.link_dest
+                    bg_color: span.bg_color
                 })
                 cur.width += tw
                 if span_asc > cur.max_ascent : cur.max_ascent = span_asc
@@ -1037,6 +1318,8 @@ fn layout_rich_lines(spans: Array[Span], max_width: float, line_height: float) A
                         link_url: span.link_url
                         link_page: span.link_page
                         link_y: span.link_y
+                        link_dest: span.link_dest
+                        bg_color: span.bg_color
                     })
                     cur.width += pw
                     if span_asc > cur.max_ascent : cur.max_ascent = span_asc
@@ -1051,6 +1334,8 @@ fn layout_rich_lines(spans: Array[Span], max_width: float, line_height: float) A
                     link_url: span.link_url
                     link_page: span.link_page
                     link_y: span.link_y
+                    link_dest: span.link_dest
+                    bg_color: span.bg_color
                 })
                 cur.width += ww
                 if span_asc > cur.max_ascent : cur.max_ascent = span_asc
@@ -1100,6 +1385,15 @@ fn draw_rich_line(page: Page, x: float, y: float, width: float, line: RichLine, 
     let cx = tx
     each line.segments as seg {
         let seg_w = seg.width + (seg.is_space ? extra_per_space : 0.0)
+        let bg = seg.bg_color
+        if isset(bg) && seg_w > 0.0 {
+            let s = sanitize_font_size(seg.style.size)
+            let pad_v = s * 0.14
+            let asc = style_ascent(seg.style)
+            let by = baseline_y - asc - pad_v
+            let bh = s + pad_v * 2.0
+            page.filled_rect(cx, by, seg_w, bh, bg, seg.style.opacity)
+        }
         if !seg.is_space || seg.style.underline || seg.style.strikethrough {
             let size = sanitize_font_size(seg.style.size)
             page.draw_text_at_baseline(cx, baseline_y, seg.text, seg.style, size, 0.0, seg_w)
@@ -1108,6 +1402,8 @@ fn draw_rich_line(page: Page, x: float, y: float, width: float, line: RichLine, 
             page.link(cx, y, seg_w, line.height, seg.link_url)
         } else if seg.link_page > 0 {
             page.page_link(cx, y, seg_w, line.height, seg.link_page, seg.link_y)
+        } else if seg.link_dest.length > 0 {
+            page.dest_link(cx, y, seg_w, line.height, seg.link_dest)
         }
         cx += seg_w
     }

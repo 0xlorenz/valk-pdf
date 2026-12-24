@@ -16,6 +16,11 @@ struct Cmap4Segment {
     range_offset_pos: uint
 }
 
+struct KernPair {
+    key: u32
+    value_1000: i16
+}
+
 /// A handle to a TrueType (`.ttf`) Unicode font embedded in a `Document`.
 ///
 /// Assign this to `TextStyle.custom_font` to render full Unicode text (Latin Extended,
@@ -55,6 +60,7 @@ struct Cmap4Segment {
     cmap_format: u16
     cmap_groups: Array[CmapGroup]
     cmap4_segments: Array[Cmap4Segment]
+    kern_pairs: Array[KernPair]
     used_gids: HashMap[u16, u32]
 
     /// Returns the PDF font resource name (e.g. `"CF1"`).
@@ -108,9 +114,35 @@ struct Cmap4Segment {
         return this.widths_1000[this.widths_1000.length - 1]
     }
 
+    /// Returns `true` if the font contains TrueType `kern` pairs.
+    + fn has_kerning() bool {
+        return this.kern_pairs.length > 0
+    }
+
+    /// Returns the horizontal kerning adjustment between `left_gid` and `right_gid` in 1/1000 em units.
+    + fn kerning(left_gid: u16, right_gid: u16) i16 {
+        let pairs = this.kern_pairs
+        if pairs.length == 0 : return 0
+        let target = (left_gid.to(u32) << 16) | right_gid.to(u32)
+        let lo: uint = 0
+        let hi: uint = pairs.length
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let k = pairs[mid].key
+            if target < k {
+                hi = mid
+            } else if target > k {
+                lo = mid + 1
+            } else {
+                return pairs[mid].value_1000
+            }
+        }
+        return 0
+    }
+
     /// Measures the rendered width of UTF-8 `text` bytes in points at `size` with zero allocations.
     + fn measure_text_bytes(text: local &[u8], size: float) float {
-        return this.measure_text_bytes_spaced(text, size, 0.0)
+        return this.measure_text_bytes_spaced(text, size, 0.0, true)
     }
 
     /// Measures the rendered width of `text` in points at `size`.
@@ -118,26 +150,37 @@ struct Cmap4Segment {
         return this.measure_text_bytes(text, size)
     }
 
-    fn measure_text_bytes_spaced(text: local &[u8], size: float, char_spacing: float) float {
+    fn measure_text_bytes_spaced(text: local &[u8], size: float, char_spacing: float, use_kerning: bool (true)) float {
         let s = sanitize_font_size(size)
         if text.length == 0 || s <= 0.0 : return 0.0
         let cs = (char_spacing == char_spacing && char_spacing > -1e4 && char_spacing < 1e4) ? char_spacing : 0.0
-        let space_w = this.glyph_width(this.glyph_id(' '.to(u32))).to(uint)
-        let total: uint = 0
+        let do_kern = use_kerning && this.kern_pairs.length > 0
+        let space_gid = this.glyph_id(' '.to(u32))
+        let space_w = this.glyph_width(space_gid).to(int)
+        let total: int = 0
         let glyph_count: uint = 0
+        let prev_gid: u16 = 0
+        let has_prev = false
         let len = text.length
         let i: uint = 0
         while i < len {
             let b0 = text[i]
             if b0 == '\t' {
-                total += space_w * TAB_SPACES
+                total += space_w * TAB_SPACES.to(int)
                 glyph_count += TAB_SPACES
+                prev_gid = space_gid
+                has_prev = true
                 i++
                 continue
             }
             let cp, step = decode_utf8_at(text, i)
             let gid = this.glyph_id(cp)
-            total += this.glyph_width(gid).to(uint)
+            if do_kern && has_prev {
+                total += this.kerning(prev_gid, gid).to(int)
+            }
+            total += this.glyph_width(gid).to(int)
+            prev_gid = gid
+            has_prev = true
             glyph_count++
             i += step
         }
@@ -180,6 +223,82 @@ struct Cmap4Segment {
             i += step
         }
         out.write_byte('>')
+    }
+
+    /// Writes UTF-8 `text` as `<HHHH> Tj` or `[<HH> kern <HH>] TJ` when TrueType kerning applies.
+    fn write_pdf_show_text(out: ByteBuffer, text: local &[u8], use_kerning: bool) {
+        if !use_kerning || this.kern_pairs.length == 0 {
+            this.write_pdf_hex_string(out, text)
+            out.write(" Tj\n")
+            return
+        }
+        // Check if any kern pair actually triggers on this run
+        let space_gid = this.glyph_id(' '.to(u32))
+        let has_any_kern = false
+        let prev_gid: u16 = 0
+        let has_prev = false
+        let len = text.length
+        let i: uint = 0
+        while i < len {
+            let b0 = text[i]
+            if b0 == '\t' {
+                prev_gid = space_gid
+                has_prev = true
+                i++
+                continue
+            }
+            let cp, step = decode_utf8_at(text, i)
+            let gid = this.glyph_id(cp)
+            if has_prev && this.kerning(prev_gid, gid) != 0 {
+                has_any_kern = true
+                break
+            }
+            prev_gid = gid
+            has_prev = true
+            i += step
+        }
+        if !has_any_kern {
+            this.write_pdf_hex_string(out, text)
+            out.write(" Tj\n")
+            return
+        }
+
+        out.write("[<")
+        prev_gid = 0
+        has_prev = false
+        i = 0
+        while i < len {
+            let b0 = text[i]
+            if b0 == '\t' {
+                this.record_glyph(space_gid, ' '.to(u32))
+                let t: uint = 0
+                while t < TAB_SPACES {
+                    write_hex_u16(out, space_gid)
+                    t++
+                }
+                prev_gid = space_gid
+                has_prev = true
+                i++
+                continue
+            }
+            let cp, step = decode_utf8_at(text, i)
+            let gid = this.glyph_id(cp)
+            this.record_glyph(gid, cp)
+            if has_prev {
+                let k = this.kerning(prev_gid, gid)
+                if k != 0 {
+                    out.write("> ")
+                    // PDF TJ positive values shift left, opposite of TrueType kern sign
+                    out.write_int_ascii((-k).to(int))
+                    out.write(" <")
+                }
+            }
+            write_hex_u16(out, gid)
+            prev_gid = gid
+            has_prev = true
+            i += step
+        }
+        out.write(">] TJ\n")
     }
 }
 
@@ -254,6 +373,7 @@ fn parse_truetype_font(id: uint, data: local &[u8]) FontRef !Error {
     let t_os2 = TtfTableRef{}
     let t_post = TtfTableRef{}
     let t_name = TtfTableRef{}
+    let t_kern = TtfTableRef{}
 
     let ti: uint = 0
     while ti < num_tables {
@@ -273,6 +393,7 @@ fn parse_truetype_font(id: uint, data: local &[u8]) FontRef !Error {
         else if tag == 0x4F532F32 : t_os2 = tref    // 'OS/2'
         else if tag == 0x706F7374 : t_post = tref   // 'post'
         else if tag == 0x6E616D65 : t_name = tref   // 'name'
+        else if tag == 0x6B65726E : t_kern = tref   // 'kern'
         ti++
     }
 
@@ -371,6 +492,9 @@ fn parse_truetype_font(id: uint, data: local &[u8]) FontRef !Error {
     // Parse 'cmap'
     let cmap_fmt, cmap_groups, cmap4_segs = parse_ttf_cmap(data, t_cmap.offset, t_cmap.length) !>
 
+    // Parse optional 'kern' (Format 0 horizontal kerning pairs)
+    let kern_pairs = t_kern.found ? parse_ttf_kern(data, t_kern.offset, t_kern.length, upem) : Array[KernPair]{}
+
     let asc_1000 = scale_font_unit_i32(ascender, upem)
     let desc_1000 = scale_font_unit_i32(descender, upem)
     let cap_1000 = scale_font_unit_i32(cap_height, upem)
@@ -402,6 +526,7 @@ fn parse_truetype_font(id: uint, data: local &[u8]) FontRef !Error {
         cmap_format: cmap_fmt
         cmap_groups: cmap_groups
         cmap4_segments: cmap4_segs
+        kern_pairs: kern_pairs
         used_gids: HashMap[u16, u32]{}
     }
 }
@@ -718,4 +843,412 @@ fn write_cid_widths_array(out: ByteBuffer, font: FontRef) {
         out.write_byte(']')
     }
     out.write_byte(']')
+}
+
+// ---- TrueType Kerning ('kern' Format 0) ----
+
+fn parse_ttf_kern(data: local &[u8], off: uint, length: uint, upem: u16) Array[KernPair] {
+    let pairs = Array[KernPair]{}
+    if length < 4 : return pairs
+    let end = off + length
+    let ver = read_u16_be(data, off)
+    let is_ms = ver == 0
+    let n_tables: uint = 0
+    let pos: uint = 0
+    if is_ms {
+        n_tables = read_u16_be(data, off + 2).to(uint)
+        pos = off + 4
+    } else if ver == 1 && length >= 8 && read_u16_be(data, off + 2) == 0 {
+        n_tables = read_u32_be(data, off + 4).to(uint)
+        pos = off + 8
+    } else {
+        return pairs
+    }
+
+    let ti: uint = 0
+    while ti < n_tables && pos < end {
+        let sub_len: uint = 0
+        let sub_fmt: uint = 0
+        let is_horiz = false
+        let body_off: uint = 0
+        if is_ms {
+            if end - pos < 6 : break
+            sub_len = read_u16_be(data, pos + 2).to(uint)
+            let cov = read_u16_be(data, pos + 4)
+            sub_fmt = (cov >> 8).to(uint)
+            is_horiz = (cov & 1) == 1 && (cov & 2) == 0 && (cov & 4) == 0
+            body_off = pos + 6
+        } else {
+            if end - pos < 8 : break
+            sub_len = read_u32_be(data, pos).to(uint)
+            let cov = read_u16_be(data, pos + 4)
+            sub_fmt = (cov & 0xFF).to(uint)
+            is_horiz = (cov & 0x8000) == 0 && (cov & 0x4000) == 0 && (cov & 0x2000) == 0
+            body_off = pos + 8
+        }
+        if sub_len < (body_off - pos) || sub_len > end - pos : break
+
+        if sub_fmt == 0 && is_horiz && pos + sub_len - body_off >= 8 {
+            let n_pairs = read_u16_be(data, body_off).to(uint)
+            let p_off = body_off + 8
+            if n_pairs * 6 <= pos + sub_len - p_off {
+                let pi: uint = 0
+                let prev_key: u32 = 0
+                let sorted = true
+                while pi < n_pairs {
+                    let rec = p_off + pi * 6
+                    let lg = read_u16_be(data, rec)
+                    let rg = read_u16_be(data, rec + 2)
+                    let val = read_i16_be(data, rec + 4).to(i32)
+                    if val != 0 {
+                        let key = (lg.to(u32) << 16) | rg.to(u32)
+                        if pairs.length > 0 && key < prev_key : sorted = false
+                        prev_key = key
+                        let scaled = scale_font_unit_i32(val, upem)
+                        if scaled != 0 {
+                            pairs.append(KernPair { key: key, value_1000: scaled.to(i16) })
+                        }
+                    }
+                    pi++
+                }
+                if !sorted : sort_kern_pairs(pairs)
+                return pairs
+            }
+        }
+        pos += sub_len
+        ti++
+    }
+    return pairs
+}
+
+fn sort_kern_pairs(pairs: Array[KernPair]) {
+    let i: uint = 1
+    while i < pairs.length {
+        let cur = pairs[i]
+        let j = i
+        while j > 0 && pairs[j - 1].key > cur.key {
+            pairs[j] = pairs[j - 1]
+            j--
+        }
+        pairs[j] = cur
+        i++
+    }
+}
+
+// ---- TrueType Font Subsetting ----
+
+struct SubsetTable {
+    tag: u32
+    data: String
+}
+
+fn sfnt_checksum(data: local &[u8]) u32 {
+    let sum: u32 = 0
+    let i: uint = 0
+    let len = data.length
+    while i + 4 <= len {
+        sum += read_u32_be(data, i)
+        i += 4
+    }
+    if i < len {
+        let tail: u32 = 0
+        let rem = len - i
+        if rem >= 1 : tail = tail | (data[i].to(u32) << 24)
+        if rem >= 2 : tail = tail | (data[i + 1].to(u32) << 16)
+        if rem >= 3 : tail = tail | (data[i + 2].to(u32) << 8)
+        sum += tail
+    }
+    return sum
+}
+
+fn compute_subset_tag(font_name: String, gids: Array[u16]) String {
+    let h: u64 = 0xCBF29CE484222325
+    let i: uint = 0
+    while i < font_name.length {
+        h = (h ^ font_name[i].to(u64)) * 0x100000001B3
+        i++
+    }
+    each gids as g {
+        h = (h ^ g.to(u64)) * 0x100000001B3
+    }
+    let out = ByteBuffer.new(6)
+    let k: uint = 0
+    while k < 6 {
+        let letter = ('A'.to(u64) + (h % 26)).to(u8)
+        out.write_byte(letter)
+        h /= 26
+        if h == 0 : h = 0x9E3779B97F4A7C15 ^ (k.to(u64) + 1)
+        k++
+    }
+    return out.into_string()
+}
+
+/// Subsets an embedded TrueType font to only its used glyphs (plus `.notdef` and composite
+/// glyph components), returning `(ttf_bytes, base_font_name)`.
+///
+/// Falls back to the full font when `glyf`/`loca` tables are absent (e.g. minimal synthetic fonts).
+fn build_ttf_subset(font: FontRef) (String, String) {
+    let raw = font.raw_ttf
+    let len = raw.length
+    if len < 12 : return (raw, font.name)
+    let num_tables = read_u16_be(raw, 4).to(uint)
+    if num_tables == 0 || 12 + num_tables * 16 > len : return (raw, font.name)
+
+    let t_head = TtfTableRef{}
+    let t_hhea = TtfTableRef{}
+    let t_maxp = TtfTableRef{}
+    let t_hmtx = TtfTableRef{}
+    let t_loca = TtfTableRef{}
+    let t_glyf = TtfTableRef{}
+    let t_os2 = TtfTableRef{}
+    let t_post = TtfTableRef{}
+    let t_name = TtfTableRef{}
+    let t_cvt = TtfTableRef{}
+    let t_fpgm = TtfTableRef{}
+    let t_prep = TtfTableRef{}
+
+    let ti: uint = 0
+    while ti < num_tables {
+        let rec = 12 + ti * 16
+        let tag = read_u32_be(raw, rec)
+        let tbl_off = read_u32_be(raw, rec + 8).to(uint)
+        let tbl_len = read_u32_be(raw, rec + 12).to(uint)
+        if tbl_off <= len && tbl_len <= len - tbl_off {
+            let tref = TtfTableRef { offset: tbl_off, length: tbl_len, found: true }
+            if tag == 0x68656164 : t_head = tref
+            else if tag == 0x68686561 : t_hhea = tref
+            else if tag == 0x6D617870 : t_maxp = tref
+            else if tag == 0x686D7478 : t_hmtx = tref
+            else if tag == 0x6C6F6361 : t_loca = tref // 'loca'
+            else if tag == 0x676C7966 : t_glyf = tref // 'glyf'
+            else if tag == 0x4F532F32 : t_os2 = tref
+            else if tag == 0x706F7374 : t_post = tref
+            else if tag == 0x6E616D65 : t_name = tref
+            else if tag == 0x63767420 : t_cvt = tref  // 'cvt '
+            else if tag == 0x6670676D : t_fpgm = tref // 'fpgm'
+            else if tag == 0x70726570 : t_prep = tref // 'prep'
+        }
+        ti++
+    }
+
+    if !t_head.found || !t_hhea.found || !t_maxp.found || !t_hmtx.found || !t_loca.found || !t_glyf.found {
+        return (raw, font.name)
+    }
+
+    let orig_num_glyphs = font.num_glyphs.to(uint)
+    let index_to_loc_fmt = read_u16_be(raw, t_head.offset + 50)
+    let loca_entry_sz: uint = index_to_loc_fmt == 0 ? 2 : 4
+    if (orig_num_glyphs + 1) * loca_entry_sz > t_loca.length {
+        return (raw, font.name)
+    }
+
+    // Build closed set of needed glyph IDs (0 + used_gids + recursive composite components)
+    let included = HashMap[u16, bool]{}
+    let queue = Array[u16]{}
+    included[0] = true
+    queue.append(0)
+    let used_keys = font.used_gids.keys()
+    used_keys.sort()
+    each used_keys as g {
+        if g.to(uint) < orig_num_glyphs && !included.has(g) {
+            included[g] = true
+            queue.append(g)
+        }
+    }
+
+    let qi: uint = 0
+    while qi < queue.length {
+        let gid = queue[qi]
+        qi++
+        let g_start, g_end = read_glyph_bounds(raw, t_loca.offset, index_to_loc_fmt, gid.to(uint), t_glyf.length)
+        if g_end > g_start && g_end - g_start >= 10 {
+            let g_abs = t_glyf.offset + g_start
+            let n_contours = read_i16_be(raw, g_abs)
+            if n_contours < 0 {
+                // Composite glyph: recursively include referenced component GIDs
+                let pos = g_abs + 10
+                let g_limit = t_glyf.offset + g_end
+                while pos + 4 <= g_limit {
+                    let cflags = read_u16_be(raw, pos)
+                    let comp_gid = read_u16_be(raw, pos + 2)
+                    pos += 4
+                    if comp_gid.to(uint) < orig_num_glyphs && !included.has(comp_gid) {
+                        included[comp_gid] = true
+                        queue.append(comp_gid)
+                    }
+                    pos += (cflags & 0x0001) != 0 ? 4 : 2
+                    if (cflags & 0x0008) != 0 {
+                        pos += 2
+                    } else if (cflags & 0x0040) != 0 {
+                        pos += 4
+                    } else if (cflags & 0x0080) != 0 {
+                        pos += 8
+                    }
+                    if (cflags & 0x0020) == 0 : break
+                }
+            }
+        }
+    }
+
+    // Determine highest needed GID so we trim trailing unused glyphs
+    let max_gid: uint = 0
+    each queue as g {
+        if g.to(uint) > max_gid : max_gid = g.to(uint)
+    }
+    let sub_num_glyphs = max_gid + 1
+
+    // Build subset 'glyf' and 32-bit 'loca'
+    let new_glyf = ByteBuffer.new(512)
+    let new_loca = ByteBuffer.new((sub_num_glyphs + 1) * 4)
+    let gid: uint = 0
+    while gid < sub_num_glyphs {
+        new_loca.write_u32_be(new_glyf.length.to(u32))
+        if included.has(gid.to(u16)) {
+            let g_start, g_end = read_glyph_bounds(raw, t_loca.offset, index_to_loc_fmt, gid, t_glyf.length)
+            if g_end > g_start {
+                new_glyf.write(raw.view(t_glyf.offset + g_start, g_end - g_start))
+                let rem = new_glyf.length % 4
+                if rem > 0 : new_glyf.fill(0, 4 - rem)
+            }
+        }
+        gid++
+    }
+    new_loca.write_u32_be(new_glyf.length.to(u32))
+    if new_glyf.length == 0 : new_glyf.fill(0, 4)
+
+    // Build trimmed 'hmtx' with sub_num_glyphs full metrics
+    let orig_num_hmetrics = read_u16_be(raw, t_hhea.offset + 34).to(uint)
+    let new_hmtx = ByteBuffer.new(sub_num_glyphs * 4)
+    let last_aw = orig_num_hmetrics > 0 ? read_u16_be(raw, t_hmtx.offset + (orig_num_hmetrics - 1) * 4) : 0
+    gid = 0
+    while gid < sub_num_glyphs {
+        if gid < orig_num_hmetrics && (gid + 1) * 4 <= t_hmtx.length {
+            new_hmtx.write(raw.view(t_hmtx.offset + gid * 4, 4))
+        } else {
+            new_hmtx.write_u16_be(last_aw)
+            let lsb_off = orig_num_hmetrics * 4 + (gid - orig_num_hmetrics) * 2
+            let lsb: u16 = lsb_off + 2 <= t_hmtx.length ? read_u16_be(raw, t_hmtx.offset + lsb_off) : 0
+            new_hmtx.write_u16_be(lsb)
+        }
+        gid++
+    }
+
+    // Patch 'head' (checkSumAdjustment=0, indexToLocFormat=1)
+    let new_head = ByteBuffer.new(t_head.length)
+    new_head.write(raw.view(t_head.offset, t_head.length))
+    new_head[8] = 0; new_head[9] = 0; new_head[10] = 0; new_head[11] = 0
+    new_head[50] = 0; new_head[51] = 1
+
+    // Patch 'hhea' (numberOfHMetrics = sub_num_glyphs)
+    let new_hhea = ByteBuffer.new(t_hhea.length)
+    new_hhea.write(raw.view(t_hhea.offset, t_hhea.length))
+    new_hhea[34] = ((sub_num_glyphs >> 8) & 0xFF).to(u8)
+    new_hhea[35] = (sub_num_glyphs & 0xFF).to(u8)
+
+    // Patch 'maxp' (numGlyphs = sub_num_glyphs)
+    let new_maxp = ByteBuffer.new(t_maxp.length)
+    new_maxp.write(raw.view(t_maxp.offset, t_maxp.length))
+    new_maxp[4] = ((sub_num_glyphs >> 8) & 0xFF).to(u8)
+    new_maxp[5] = (sub_num_glyphs & 0xFF).to(u8)
+
+    // Minimal Format 3.0 'post' table (32 bytes, no glyph names)
+    let new_post = ByteBuffer.new(32)
+    new_post.write_u32_be(0x00030000)
+    if t_post.found && t_post.length >= 32 {
+        new_post.write(raw.view(t_post.offset + 4, 28))
+    } else if t_post.found && t_post.length >= 16 {
+        new_post.write(raw.view(t_post.offset + 4, 12))
+        new_post.fill(0, 16)
+    } else {
+        new_post.fill(0, 28)
+    }
+
+    // Collect subset tables and sort by tag ascending
+    let tables = Array[SubsetTable]{}
+    if t_os2.found : tables.append(SubsetTable { tag: 0x4F532F32, data: raw.range(t_os2.offset, t_os2.length) })
+    if t_cvt.found : tables.append(SubsetTable { tag: 0x63767420, data: raw.range(t_cvt.offset, t_cvt.length) })
+    if t_fpgm.found : tables.append(SubsetTable { tag: 0x6670676D, data: raw.range(t_fpgm.offset, t_fpgm.length) })
+    tables.append(SubsetTable { tag: 0x676C7966, data: new_glyf.into_string() })
+    tables.append(SubsetTable { tag: 0x68656164, data: new_head.into_string() })
+    tables.append(SubsetTable { tag: 0x68686561, data: new_hhea.into_string() })
+    tables.append(SubsetTable { tag: 0x686D7478, data: new_hmtx.into_string() })
+    tables.append(SubsetTable { tag: 0x6C6F6361, data: new_loca.into_string() })
+    tables.append(SubsetTable { tag: 0x6D617870, data: new_maxp.into_string() })
+    if t_name.found : tables.append(SubsetTable { tag: 0x6E616D65, data: raw.range(t_name.offset, t_name.length) })
+    tables.append(SubsetTable { tag: 0x706F7374, data: new_post.into_string() })
+    if t_prep.found : tables.append(SubsetTable { tag: 0x70726570, data: raw.range(t_prep.offset, t_prep.length) })
+
+    // Sort tables by tag
+    let si: uint = 1
+    while si < tables.length {
+        let cur = tables[si]
+        let sj = si
+        while sj > 0 && tables[sj - 1].tag > cur.tag {
+            tables[sj] = tables[sj - 1]
+            sj--
+        }
+        tables[sj] = cur
+        si++
+    }
+
+    let n = tables.length
+    let max_pow2: uint = 1
+    let entry_sel: uint = 0
+    while max_pow2 * 2 <= n {
+        max_pow2 *= 2
+        entry_sel++
+    }
+    let search_range = max_pow2 * 16
+    let range_shift = n * 16 - search_range
+
+    let out = ByteBuffer.new(1024)
+    out.write_u32_be(0x00010000)
+    out.write_u16_be(n.to(u16))
+    out.write_u16_be(search_range.to(u16))
+    out.write_u16_be(entry_sel.to(u16))
+    out.write_u16_be(range_shift.to(u16))
+
+    let data_off: uint = 12 + n * 16
+    let head_abs_off: uint = 0
+    each tables as tbl {
+        if tbl.tag == 0x68656164 : head_abs_off = data_off
+        out.write_u32_be(tbl.tag)
+        out.write_u32_be(sfnt_checksum(tbl.data))
+        out.write_u32_be(data_off.to(u32))
+        out.write_u32_be(tbl.data.length.to(u32))
+        data_off += (tbl.data.length + 3) & ~3
+    }
+    each tables as tbl {
+        out.write(tbl.data)
+        let rem = tbl.data.length % 4
+        if rem > 0 : out.fill(0, 4 - rem)
+    }
+
+    // Patch head.checkSumAdjustment = 0xB1B0AFBA - whole_font_checksum
+    let adj: u32 = 0xB1B0AFBA - sfnt_checksum(out.view())
+    if head_abs_off + 12 <= out.length {
+        out[head_abs_off + 8] = ((adj >> 24) & 0xFF).to(u8)
+        out[head_abs_off + 9] = ((adj >> 16) & 0xFF).to(u8)
+        out[head_abs_off + 10] = ((adj >> 8) & 0xFF).to(u8)
+        out[head_abs_off + 11] = (adj & 0xFF).to(u8)
+    }
+
+    let tag = compute_subset_tag(font.name, used_keys)
+    return (out.into_string(), tag + "+" + font.name)
+}
+
+fn read_glyph_bounds(raw: String, loca_off: uint, fmt: u16, gid: uint, glyf_len: uint) (uint, uint) {
+    let s: uint = 0
+    let e: uint = 0
+    if fmt == 0 {
+        s = read_u16_be(raw, loca_off + gid * 2).to(uint) * 2
+        e = read_u16_be(raw, loca_off + (gid + 1) * 2).to(uint) * 2
+    } else {
+        s = read_u32_be(raw, loca_off + gid * 4).to(uint)
+        e = read_u32_be(raw, loca_off + (gid + 1) * 4).to(uint)
+    }
+    if s > glyf_len : s = glyf_len
+    if e > glyf_len : e = glyf_len
+    if e < s : e = s
+    return (s, e)
 }

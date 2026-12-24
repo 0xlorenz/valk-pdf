@@ -1,10 +1,10 @@
 use valk.compress
 
 // Adam7 interlace pass parameters: (x0, y0, dx, dy)
-global ADAM7_X0: [uint x 7] ({ 0, 4, 0, 2, 0, 1, 0 })
-global ADAM7_Y0: [uint x 7] ({ 0, 0, 4, 0, 2, 0, 1 })
-global ADAM7_DX: [uint x 7] ({ 8, 8, 4, 4, 2, 2, 1 })
-global ADAM7_DY: [uint x 7] ({ 8, 8, 8, 4, 4, 2, 2 })
+@shared ADAM7_X0: [uint x 7] ({ 0, 4, 0, 2, 0, 1, 0 })
+@shared ADAM7_Y0: [uint x 7] ({ 0, 0, 4, 0, 2, 0, 1 })
+@shared ADAM7_DX: [uint x 7] ({ 8, 8, 4, 4, 2, 2, 1 })
+@shared ADAM7_DY: [uint x 7] ({ 8, 8, 8, 4, 4, 2, 2 })
 
 /// Pure-Valk PNG decoder producing an `ImageEntry` ready for FlateDecode PDF embedding.
 ///

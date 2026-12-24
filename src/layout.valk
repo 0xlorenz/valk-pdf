@@ -28,6 +28,24 @@
     + strikethrough: bool (false)
     /// Extra horizontal character spacing (`Tc`) in points.
     + char_spacing: float (0.0)
+    /// Enables TrueType `kern` pair kerning when using an embedded `custom_font`.
+    + kerning: bool (true)
+}
+
+/// Configuration for diagonal page watermarks rendered via `Page.watermark` or `DocumentOptions.watermark_text`.
++ struct WatermarkOptions {
+    /// Standard PDF Type1 font when `custom_font` is `null`.
+    + font: Font (Font.helvetica_bold)
+    /// Optional embedded TrueType font handle.
+    + custom_font: ?FontRef (null)
+    /// Font size in points.
+    + size: float (54.0)
+    /// Text color.
+    + color: Color (Color.hex(0x94A3B8))
+    /// Fill opacity (`0.0..1.0`).
+    + opacity: float (0.18)
+    /// Rotation angle in degrees clockwise (default `-45.0` slopes bottom-left to top-right).
+    + angle: float (-45.0)
 }
 
 /// An inline rich-text run with independent styling and optional link target.
@@ -42,6 +60,10 @@
     + link_page: uint (0)
     /// Optional top-down `y` destination on `link_page` in points.
     + link_y: float (0.0)
+    /// Optional named destination target registered via `Document.add_destination`.
+    + link_dest: String ("")
+    /// Optional inline background highlight color (e.g. for inline code or badges).
+    + bg_color: ?Color (null)
 
     /// Creates a styled rich-text span.
     + static fn new(text: String, style: TextStyle (TextStyle{})) Span {
@@ -72,6 +94,20 @@
         }
     }
 
+    /// Creates a monospace inline code span with an optional background highlight.
+    + static fn code(
+        text: String,
+        size: float (10.0),
+        color: Color (Color.hex(0x0F172A)),
+        bg_color: ?Color (Color.hex(0xF1F5F9))
+    ) Span {
+        return Span {
+            text: text
+            style: TextStyle { font: Font.courier, size: size, color: color }
+            bg_color: bg_color
+        }
+    }
+
     /// Creates a clickable underlined hyperlink span.
     + static fn link(text: String, url: String, style: ?TextStyle (null)) Span {
         let s = style ?? TextStyle {
@@ -81,6 +117,28 @@
             underline: true
         }
         return Span { text: text, style: s, link_url: url }
+    }
+
+    /// Creates a clickable internal page-jump link span.
+    + static fn page_link(text: String, target_page: uint, target_y: float (0.0), style: ?TextStyle (null)) Span {
+        let s = style ?? TextStyle {
+            font: Font.helvetica
+            size: 11.0
+            color: Color.blue()
+            underline: true
+        }
+        return Span { text: text, style: s, link_page: target_page, link_y: target_y }
+    }
+
+    /// Creates a clickable named-destination link span.
+    + static fn dest_link(text: String, dest_name: String, style: ?TextStyle (null)) Span {
+        let s = style ?? TextStyle {
+            font: Font.helvetica
+            size: 11.0
+            color: Color.blue()
+            underline: true
+        }
+        return Span { text: text, style: s, link_dest: dest_name }
     }
 }
 
@@ -107,7 +165,7 @@
 + fn measure_text_style_bytes(text: local &[u8], style: TextStyle) float {
     let cf = style.custom_font
     if isset(cf) {
-        return cf.measure_text_bytes_spaced(text, style.size, style.char_spacing)
+        return cf.measure_text_bytes_spaced(text, style.size, style.char_spacing, style.kerning)
     }
     return measure_text_bytes_spaced(text, style.font, style.size, style.char_spacing)
 }
@@ -143,6 +201,7 @@ fn style_line_height(style: TextStyle) float {
     size: float
     custom_font: ?FontRef
     char_spacing: float
+    kerning: bool (true)
 
     pos: uint (0)
     done: bool (false)
@@ -170,6 +229,7 @@ fn style_line_height(style: TextStyle) float {
             size: sanitize_font_size(style.size)
             custom_font: style.custom_font
             char_spacing: sanitize_char_spacing(style.char_spacing)
+            kerning: style.kerning
         }
     }
 
@@ -217,6 +277,38 @@ fn style_line_height(style: TextStyle) float {
     }
 
     fn measure_span_raw(text: local &[u8], start: uint, end: uint) (float, uint) {
+        let cf = this.custom_font
+        if isset(cf) && this.kerning && cf.has_kerning() {
+            let s = this.size
+            let space_gid = cf.glyph_id(' '.to(u32))
+            let space_w = cf.glyph_width(space_gid).to(int)
+            let total: int = 0
+            let glyphs: uint = 0
+            let prev_gid: u16 = 0
+            let has_prev = false
+            let i = start
+            while i < end {
+                let b0 = text[i]
+                if b0 == '\t' {
+                    total += space_w * TAB_SPACES.to(int)
+                    glyphs += TAB_SPACES
+                    prev_gid = space_gid
+                    has_prev = true
+                    i++
+                    continue
+                }
+                let cp, step = decode_utf8_at(text, i)
+                let gid = cf.glyph_id(cp)
+                if has_prev : total += cf.kerning(prev_gid, gid).to(int)
+                total += cf.glyph_width(gid).to(int)
+                prev_gid = gid
+                has_prev = true
+                glyphs++
+                i += step > 0 ? step : 1
+            }
+            let raw_w = total.to(float) * s / 1000.0
+            return (raw_w > 0.0 ? raw_w : 0.0, glyphs)
+        }
         let raw_w: float = 0.0
         let glyphs: uint = 0
         let i = start

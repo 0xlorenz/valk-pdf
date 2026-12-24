@@ -4,25 +4,42 @@ use valk.io
 value MAX_XREF_OFFSET (9999999999)
 
 /// Byte-counting buffered stream writer used to emit PDF objects directly to any `io.Writer`
-/// without buffering the entire PDF in memory.
+/// without buffering the entire PDF in memory. Fast-paths `ByteBuffer` to avoid double-copying.
 class PdfStreamWriter {
     writer: io.Writer
     bytes_written: uint (0)
     scratch: ByteBuffer
+    is_direct: bool (false)
+    base_offset: uint (0)
 
     static fn new(writer: io.Writer) PdfStreamWriter {
-        return PdfStreamWriter {
-            writer: writer
-            scratch: ByteBuffer.new(2048)
+        match writer {
+            ByteBuffer as buf => {
+                return PdfStreamWriter {
+                    writer: writer
+                    scratch: buf
+                    is_direct: true
+                    base_offset: buf.length
+                }
+            }
+            default => {
+                return PdfStreamWriter {
+                    writer: writer
+                    scratch: ByteBuffer.new(2048)
+                }
+            }
         }
     }
 
     fn pos() uint {
+        if this.is_direct {
+            return this.scratch.length - this.base_offset
+        }
         return this.bytes_written + this.scratch.length
     }
 
     fn flush() !Error {
-        if this.scratch.length == 0 : return
+        if this.is_direct || this.scratch.length == 0 : return
         let view = this.scratch.view()
         io.write_all(this.writer, view) ! throw .io("Failed to write PDF bytes to io.Writer")
         this.bytes_written += view.length
@@ -31,6 +48,10 @@ class PdfStreamWriter {
 
     fn write_raw(data: local &[u8]) !Error {
         if data.length == 0 : return
+        if this.is_direct {
+            this.scratch.write(data)
+            return
+        }
         this.flush() !>
         io.write_all(this.writer, data) ! throw .io("Failed to write PDF stream payload to io.Writer")
         this.bytes_written += data.length
@@ -43,6 +64,11 @@ class PdfStreamWriter {
         }
         offsets[obj_id] = p
     }
+}
+
+struct AttachObjIds {
+    stream_id: uint (0)
+    filespec_id: uint (0)
 }
 
 struct CustomFontObjIds {
@@ -77,15 +103,38 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
     }
 
     let total_pages = body_pages.length
+    let has_bg = isset(doc.background) || doc.watermark_text.length > 0
     let has_hf = isset(doc.header) || doc.header_text.length > 0 || isset(doc.footer) || doc.footer_text.length > 0
 
-    // Render headers/footers into lightweight overlay pages without cloning body page streams
+    // Render background/watermark underlays and header/footer overlays without cloning body streams
+    let bg_pages = Array[?Page]{}
     let overlay_pages = Array[?Page]{}
     let pi: uint = 0
     while pi < total_pages {
+        let body = body_pages[pi]
+        let bg_gs_count: uint = 0
+        let bg_sh_count: uint = 0
+        if has_bg {
+            let bg = Page.new(PageSize { width: body.width, height: body.height }, pi + 1, body.ext_gstates.length, body.shadings.length)
+            render_background(doc, bg, pi + 1, total_pages)
+            if bg.stream.length > 0 || bg.annotations.length > 0 {
+                bg_gs_count = bg.ext_gstates.length
+                bg_sh_count = bg.shadings.length
+                bg_pages.append(bg)
+            } else {
+                bg_pages.append(null)
+            }
+        } else {
+            bg_pages.append(null)
+        }
+
         if has_hf {
-            let body = body_pages[pi]
-            let ov = Page.new(PageSize { width: body.width, height: body.height }, pi + 1, body.ext_gstates.length)
+            let ov = Page.new(
+                PageSize { width: body.width, height: body.height },
+                pi + 1,
+                body.ext_gstates.length + bg_gs_count,
+                body.shadings.length + bg_sh_count
+            )
             render_header_footer(doc, ov, pi + 1, total_pages)
             if ov.stream.length > 0 || ov.annotations.length > 0 {
                 overlay_pages.append(ov)
@@ -107,6 +156,10 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
 
     pi = 0
     while pi < total_pages {
+        let bg = bg_pages[pi]
+        if isset(bg) {
+            collect_page_usage(bg, used_fonts, used_custom_fonts, used_images)
+        }
         collect_page_usage(body_pages[pi], used_fonts, used_custom_fonts, used_images)
         let ov = overlay_pages[pi]
         if isset(ov) {
@@ -114,6 +167,25 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         }
         pi++
     }
+
+    // Build sorted list of valid named destinations for PDF Name Tree & link validation
+    let sorted_dests = Array[NamedDestination]{}
+    let valid_dest_names = HashMap[String, bool]{}
+    each doc.destinations as d {
+        let pnum = d.page_num
+        if pnum < 1 : pnum = 1
+        if pnum > total_pages : pnum = total_pages
+        sorted_dests.append(NamedDestination { name: d.name, page_num: pnum, y: d.y })
+        valid_dest_names[d.name] = true
+    }
+    sort_destinations(sorted_dests)
+
+    // Sort attachments lexicographically by name for /EmbeddedFiles Name Tree
+    let sorted_attachments = Array[AttachmentEntry]{}
+    each doc.attachments as att {
+        sorted_attachments.append(att)
+    }
+    sort_attachments(sorted_attachments)
 
     // Assign PDF object numbers: 1 = Catalog, 2 = Pages
     let next_id: uint = 3
@@ -177,19 +249,34 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         ii++
     }
 
-    // Per-page ExtGState IDs, content stream IDs, link annotation IDs, and Page object IDs
+    // Per-page ExtGState, Shading, content stream, annotation, and Page object IDs
+    let page_bg_gs_ids = Array[Array[uint]]{}
     let page_gs_ids = Array[Array[uint]]{}
     let page_ov_gs_ids = Array[Array[uint]]{}
+    let page_bg_sh_ids = Array[Array[uint]]{}
+    let page_sh_ids = Array[Array[uint]]{}
+    let page_ov_sh_ids = Array[Array[uint]]{}
+    let page_bg_cids = Array[uint]{}
     let page_body_cids = Array[uint]{}
     let page_ov_cids = Array[uint]{}
-    let page_annots = Array[Array[LinkAnnotation]]{}
+    let page_annots = Array[Array[PageAnnotation]]{}
     let page_annot_ids = Array[Array[uint]]{}
     let page_obj_ids = Array[uint]{}
 
     pi = 0
     while pi < total_pages {
+        let bg = bg_pages[pi]
         let body = body_pages[pi]
         let ov = overlay_pages[pi]
+
+        let bg_gs_ids = Array[uint]{}
+        if isset(bg) {
+            each bg.ext_gstates as _ {
+                bg_gs_ids.append(next_id)
+                next_id++
+            }
+        }
+        page_bg_gs_ids.append(bg_gs_ids)
 
         let gs_ids = Array[uint]{}
         each body.ext_gstates as _ {
@@ -207,6 +294,38 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         }
         page_ov_gs_ids.append(ov_gs_ids)
 
+        let bg_sh_ids = Array[uint]{}
+        if isset(bg) {
+            each bg.shadings as _ {
+                bg_sh_ids.append(next_id)
+                next_id++
+            }
+        }
+        page_bg_sh_ids.append(bg_sh_ids)
+
+        let sh_ids = Array[uint]{}
+        each body.shadings as _ {
+            sh_ids.append(next_id)
+            next_id++
+        }
+        page_sh_ids.append(sh_ids)
+
+        let ov_sh_ids = Array[uint]{}
+        if isset(ov) {
+            each ov.shadings as _ {
+                ov_sh_ids.append(next_id)
+                next_id++
+            }
+        }
+        page_ov_sh_ids.append(ov_sh_ids)
+
+        if isset(bg) && bg.stream.length > 0 {
+            page_bg_cids.append(next_id)
+            next_id++
+        } else {
+            page_bg_cids.append(0)
+        }
+
         page_body_cids.append(next_id)
         next_id++
 
@@ -217,11 +336,14 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
             page_ov_cids.append(0)
         }
 
-        let valid_annots = Array[LinkAnnotation]{}
+        let valid_annots = Array[PageAnnotation]{}
         let a_ids = Array[uint]{}
-        append_valid_annotations(body.annotations, total_pages, valid_annots)
+        if isset(bg) {
+            append_valid_annotations(bg.annotations, total_pages, valid_dest_names, valid_annots)
+        }
+        append_valid_annotations(body.annotations, total_pages, valid_dest_names, valid_annots)
         if isset(ov) {
-            append_valid_annotations(ov.annotations, total_pages, valid_annots)
+            append_valid_annotations(ov.annotations, total_pages, valid_dest_names, valid_annots)
         }
         each valid_annots as _ {
             a_ids.append(next_id)
@@ -233,6 +355,13 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         page_obj_ids.append(next_id)
         next_id++
         pi++
+    }
+
+    // Embedded file attachment object IDs (2 objects per attachment: EmbeddedFile stream + Filespec)
+    let attach_ids = Array[AttachObjIds]{}
+    each sorted_attachments as _ {
+        attach_ids.append(AttachObjIds { stream_id: next_id, filespec_id: next_id + 1 })
+        next_id += 2
     }
 
     // Document Outlines / Bookmarks tree
@@ -277,6 +406,51 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         out.write(" /Outlines ")
         out.write_uint_ascii(outlines_root_id)
         out.write(" 0 R")
+    }
+    if sorted_dests.length > 0 || sorted_attachments.length > 0 {
+        out.write(" /Names <<")
+        if sorted_dests.length > 0 {
+            out.write(" /Dests << /Names [")
+            let di: uint = 0
+            while di < sorted_dests.length {
+                if di > 0 : out.write_byte(' ')
+                let d = sorted_dests[di]
+                write_pdf_literal_string(out, d.name)
+                let pidx = d.page_num - 1
+                let tp = body_pages[pidx]
+                out.write(" [")
+                out.write_uint_ascii(page_obj_ids[pidx])
+                out.write(" 0 R /XYZ null ")
+                write_pdf_num(out, tp.pdf_y(d.y))
+                out.write(" null]")
+                di++
+            }
+            out.write("] >>")
+        }
+        if sorted_attachments.length > 0 {
+            out.write(" /EmbeddedFiles << /Names [")
+            let ei: uint = 0
+            while ei < sorted_attachments.length {
+                if ei > 0 : out.write_byte(' ')
+                write_pdf_literal_string(out, sorted_attachments[ei].name)
+                out.write_byte(' ')
+                out.write_uint_ascii(attach_ids[ei].filespec_id)
+                out.write(" 0 R")
+                ei++
+            }
+            out.write("] >>")
+        }
+        out.write(" >>")
+    }
+    if doc.page_mode != PageMode.none {
+        out.write(" /PageMode /")
+        match doc.page_mode {
+            PageMode.use_outlines => out.write("UseOutlines")
+            PageMode.use_thumbs => out.write("UseThumbs")
+            PageMode.full_screen => out.write("FullScreen")
+            PageMode.use_attachments => out.write("UseAttachments")
+            default => {}
+        }
     }
     out.write(" >>\nendobj\n")
 
@@ -358,7 +532,7 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
     while cfi < doc.fonts.length {
         let ids = cf_ids[cfi]
         if ids.type0_id > 0 {
-            emit_truetype_font_objects(sw, offsets, doc.fonts[cfi], ids, doc.compress) !>
+            emit_truetype_font_objects(sw, offsets, doc.fonts[cfi], ids, doc.compress, doc.subset_fonts) !>
         }
         cfi++
     }
@@ -375,17 +549,39 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         ii++
     }
 
-    // Per-page ExtGState objects, content streams, link annotations, and Page objects
+    // Per-page ExtGState/Shading objects, content streams, annotations, and Page objects
     pi = 0
     while pi < total_pages {
+        let bg = bg_pages[pi]
         let body = body_pages[pi]
         let ov = overlay_pages[pi]
+        let bg_gs_ids = page_bg_gs_ids[pi]
         let gs_ids = page_gs_ids[pi]
         let ov_gs_ids = page_ov_gs_ids[pi]
+        let bg_sh_ids = page_bg_sh_ids[pi]
+        let sh_ids = page_sh_ids[pi]
+        let ov_sh_ids = page_ov_sh_ids[pi]
 
+        if isset(bg) {
+            emit_ext_gstates(sw, offsets, bg.ext_gstates, bg_gs_ids) !>
+        }
         emit_ext_gstates(sw, offsets, body.ext_gstates, gs_ids) !>
         if isset(ov) {
             emit_ext_gstates(sw, offsets, ov.ext_gstates, ov_gs_ids) !>
+        }
+
+        if isset(bg) {
+            emit_shadings(sw, offsets, bg.shadings, bg_sh_ids) !>
+        }
+        emit_shadings(sw, offsets, body.shadings, sh_ids) !>
+        if isset(ov) {
+            emit_shadings(sw, offsets, ov.shadings, ov_sh_ids) !>
+        }
+
+        // Optional background/watermark underlay content stream (rendered behind body)
+        let bg_cid = page_bg_cids[pi]
+        if bg_cid > 0 && isset(bg) {
+            emit_content_stream(sw, offsets, bg_cid, bg.stream.view(), doc.compress) !>
         }
 
         // Body content stream (zero-copy view of ByteBuffer!)
@@ -398,38 +594,14 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
             emit_content_stream(sw, offsets, ov_cid, ov.stream.view(), doc.compress) !>
         }
 
-        // Link annotation objects
+        // Page annotation objects (Link, Text Note, Highlight)
         let annots = page_annots[pi]
         let a_ids = page_annot_ids[pi]
         let ai: uint = 0
         while ai < annots.length {
             let ann = annots[ai]
             let aid = a_ids[ai]
-            sw.record_offset(offsets, aid) !>
-            out.write_uint_ascii(aid)
-            out.write(" 0 obj\n<< /Type /Annot /Subtype /Link /Rect [")
-            write_pdf_num(out, ann.x)
-            out.write_byte(' ')
-            write_pdf_num(out, body.pdf_y(ann.y + ann.h))
-            out.write_byte(' ')
-            write_pdf_num(out, ann.x + ann.w)
-            out.write_byte(' ')
-            write_pdf_num(out, body.pdf_y(ann.y))
-            out.write("] /Border [0 0 0]")
-            if ann.kind == LinkKind.uri {
-                out.write(" /A << /Type /Action /S /URI /URI ")
-                write_pdf_literal_string(out, ann.url)
-                out.write(" >>")
-            } else {
-                let target_idx = ann.target_page - 1
-                let target_page = body_pages[target_idx]
-                out.write(" /Dest [")
-                out.write_uint_ascii(page_obj_ids[target_idx])
-                out.write(" 0 R /XYZ null ")
-                write_pdf_num(out, target_page.pdf_y(ann.target_y))
-                out.write(" null]")
-            }
-            out.write(" >>\nendobj\n")
+            emit_annotation_object(sw, offsets, aid, ann, body, body_pages, page_obj_ids) !>
             ai++
         }
 
@@ -441,20 +613,26 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         write_pdf_num(out, body.width)
         out.write_byte(' ')
         write_pdf_num(out, body.height)
-        out.write("] /Resources <<")
+        out.write("]")
+        if body.rotation != 0 {
+            out.write(" /Rotate ")
+            out.write_uint_ascii(body.rotation)
+        }
+        out.write(" /Resources <<")
 
-        // Page font resources (Type1 + custom TTF, merged from body + overlay)
+        // Page font resources (Type1 + custom TTF, merged from bg + body + overlay)
         let page_t1: [bool x 14] = { false... }
         let any_fonts = false
         fi = 0
         while fi < FONT_COUNT {
-            if body.used_fonts[fi] || (isset(ov) && ov.used_fonts[fi]) {
+            if body.used_fonts[fi] || (isset(bg) && bg.used_fonts[fi]) || (isset(ov) && ov.used_fonts[fi]) {
                 page_t1[fi] = true
                 any_fonts = true
             }
             fi++
         }
         let page_cf = Array[uint]{}
+        if isset(bg) : merge_unique_ids(bg.used_custom_fonts, page_cf)
         merge_unique_ids(body.used_custom_fonts, page_cf)
         if isset(ov) : merge_unique_ids(ov.used_custom_fonts, page_cf)
         if page_cf.length > 0 : any_fonts = true
@@ -487,8 +665,9 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
             out.write(" >>")
         }
 
-        // Page image XObject resources (merged from body + overlay)
+        // Page image XObject resources (merged from bg + body + overlay)
         let page_imgs = Array[uint]{}
+        if isset(bg) : merge_unique_ids(bg.used_images, page_imgs)
         merge_unique_ids(body.used_images, page_imgs)
         if isset(ov) : merge_unique_ids(ov.used_images, page_imgs)
         if page_imgs.length > 0 {
@@ -505,8 +684,8 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
             out.write(" >>")
         }
 
-        // Page ExtGState resources (body + overlay)
-        let has_gs = body.ext_gstates.length > 0 || (isset(ov) && ov.ext_gstates.length > 0)
+        // Page ExtGState resources (bg + body + overlay)
+        let has_gs = body.ext_gstates.length > 0 || (isset(bg) && bg.ext_gstates.length > 0) || (isset(ov) && ov.ext_gstates.length > 0)
         if has_gs {
             out.write(" /ExtGState <<")
             let gi: uint = 0
@@ -517,6 +696,17 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
                 out.write_uint_ascii(gs_ids[gi])
                 out.write(" 0 R")
                 gi++
+            }
+            if isset(bg) {
+                gi = 0
+                while gi < bg.ext_gstates.length {
+                    out.write(" /GS")
+                    out.write_uint_ascii(bg.ext_gstates[gi].id)
+                    out.write_byte(' ')
+                    out.write_uint_ascii(bg_gs_ids[gi])
+                    out.write(" 0 R")
+                    gi++
+                }
             }
             if isset(ov) {
                 gi = 0
@@ -532,13 +722,62 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
             out.write(" >>")
         }
 
+        // Page Shading resources (bg + body + overlay)
+        let has_sh = body.shadings.length > 0 || (isset(bg) && bg.shadings.length > 0) || (isset(ov) && ov.shadings.length > 0)
+        if has_sh {
+            out.write(" /Shading <<")
+            let shi: uint = 0
+            while shi < body.shadings.length {
+                out.write(" /Sh")
+                out.write_uint_ascii(body.shadings[shi].id)
+                out.write_byte(' ')
+                out.write_uint_ascii(sh_ids[shi])
+                out.write(" 0 R")
+                shi++
+            }
+            if isset(bg) {
+                shi = 0
+                while shi < bg.shadings.length {
+                    out.write(" /Sh")
+                    out.write_uint_ascii(bg.shadings[shi].id)
+                    out.write_byte(' ')
+                    out.write_uint_ascii(bg_sh_ids[shi])
+                    out.write(" 0 R")
+                    shi++
+                }
+            }
+            if isset(ov) {
+                shi = 0
+                while shi < ov.shadings.length {
+                    out.write(" /Sh")
+                    out.write_uint_ascii(ov.shadings[shi].id)
+                    out.write_byte(' ')
+                    out.write_uint_ascii(ov_sh_ids[shi])
+                    out.write(" 0 R")
+                    shi++
+                }
+            }
+            out.write(" >>")
+        }
+
         out.write(" >> /Contents ")
-        if ov_cid > 0 {
+        if bg_cid > 0 || ov_cid > 0 {
             out.write_byte('[')
+            let need_sp = false
+            if bg_cid > 0 {
+                out.write_uint_ascii(bg_cid)
+                out.write(" 0 R")
+                need_sp = true
+            }
+            if need_sp : out.write_byte(' ')
             out.write_uint_ascii(body_cid)
-            out.write(" 0 R ")
-            out.write_uint_ascii(ov_cid)
-            out.write(" 0 R]")
+            out.write(" 0 R")
+            if ov_cid > 0 {
+                out.write_byte(' ')
+                out.write_uint_ascii(ov_cid)
+                out.write(" 0 R")
+            }
+            out.write_byte(']')
         } else {
             out.write_uint_ascii(body_cid)
             out.write(" 0 R")
@@ -559,6 +798,13 @@ fn serialize_document_into(doc: Document, writer: io.Writer) !Error {
         out.write(" >>\nendobj\n")
         sw.flush() !>
         pi++
+    }
+
+    // Embedded file attachment objects (EmbeddedFile stream + Filespec)
+    let ei: uint = 0
+    while ei < sorted_attachments.length {
+        emit_attachment_objects(sw, offsets, sorted_attachments[ei], attach_ids[ei], doc.compress) !>
+        ei++
     }
 
     // Outlines root + items
@@ -683,15 +929,323 @@ fn merge_unique_ids(src: Array[uint], dst: Array[uint]) {
     }
 }
 
-fn append_valid_annotations(src: Array[LinkAnnotation], total_pages: uint, dst: Array[LinkAnnotation]) {
+fn append_valid_annotations(
+    src: Array[PageAnnotation],
+    total_pages: uint,
+    valid_dests: HashMap[String, bool],
+    dst: Array[PageAnnotation]
+) {
     each src as ann {
-        if ann.kind == LinkKind.page {
-            if ann.target_page >= 1 && ann.target_page <= total_pages {
+        match ann.kind {
+            AnnotKind.link_uri => {
+                if ann.url.length > 0 : dst.append(ann)
+            }
+            AnnotKind.link_page => {
+                if ann.target_page >= 1 && ann.target_page <= total_pages : dst.append(ann)
+            }
+            AnnotKind.link_dest => {
+                if valid_dests.has(ann.dest_name) : dst.append(ann)
+            }
+            AnnotKind.text_note => {
+                if ann.contents.length > 0 : dst.append(ann)
+            }
+            AnnotKind.highlight => {
                 dst.append(ann)
             }
-        } else if ann.url.length > 0 {
-            dst.append(ann)
         }
+    }
+}
+
+fn emit_annotation_object(
+    sw: PdfStreamWriter,
+    offsets: Array[uint],
+    aid: uint,
+    ann: PageAnnotation,
+    body: Page,
+    body_pages: Array[Page],
+    page_obj_ids: Array[uint]
+) !Error {
+    let out = sw.scratch
+    sw.record_offset(offsets, aid) !>
+    out.write_uint_ascii(aid)
+    let x1 = ann.x
+    let y1 = body.pdf_y(ann.y + ann.h)
+    let x2 = ann.x + ann.w
+    let y2 = body.pdf_y(ann.y)
+
+    if ann.kind == AnnotKind.text_note {
+        out.write(" 0 obj\n<< /Type /Annot /Subtype /Text /Rect [")
+        write_pdf_num(out, x1)
+        out.write_byte(' ')
+        write_pdf_num(out, y1)
+        out.write_byte(' ')
+        write_pdf_num(out, x2)
+        out.write_byte(' ')
+        write_pdf_num(out, y2)
+        out.write("] /Contents ")
+        write_pdf_text_string(out, ann.contents)
+        if ann.title.length > 0 {
+            out.write(" /T ")
+            write_pdf_text_string(out, ann.title)
+        }
+        out.write(" /C [")
+        write_pdf_num(out, clamp01(ann.color.r))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(ann.color.g))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(ann.color.b))
+        out.write("] /Name /Note /Open ")
+        out.write(ann.open ? "true" : "false")
+        out.write(" >>\nendobj\n")
+        return
+    }
+
+    if ann.kind == AnnotKind.highlight {
+        out.write(" 0 obj\n<< /Type /Annot /Subtype /Highlight /Rect [")
+        write_pdf_num(out, x1)
+        out.write_byte(' ')
+        write_pdf_num(out, y1)
+        out.write_byte(' ')
+        write_pdf_num(out, x2)
+        out.write_byte(' ')
+        write_pdf_num(out, y2)
+        out.write("] /QuadPoints [")
+        write_pdf_num(out, x1); out.write_byte(' '); write_pdf_num(out, y2); out.write_byte(' ')
+        write_pdf_num(out, x2); out.write_byte(' '); write_pdf_num(out, y2); out.write_byte(' ')
+        write_pdf_num(out, x1); out.write_byte(' '); write_pdf_num(out, y1); out.write_byte(' ')
+        write_pdf_num(out, x2); out.write_byte(' '); write_pdf_num(out, y1)
+        out.write("] /C [")
+        write_pdf_num(out, clamp01(ann.color.r))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(ann.color.g))
+        out.write_byte(' ')
+        write_pdf_num(out, clamp01(ann.color.b))
+        out.write("]")
+        if ann.contents.length > 0 {
+            out.write(" /Contents ")
+            write_pdf_text_string(out, ann.contents)
+        }
+        out.write(" >>\nendobj\n")
+        return
+    }
+
+    out.write(" 0 obj\n<< /Type /Annot /Subtype /Link /Rect [")
+    write_pdf_num(out, x1)
+    out.write_byte(' ')
+    write_pdf_num(out, y1)
+    out.write_byte(' ')
+    write_pdf_num(out, x2)
+    out.write_byte(' ')
+    write_pdf_num(out, y2)
+    out.write("] /Border [0 0 0]")
+    if ann.kind == AnnotKind.link_uri {
+        out.write(" /A << /Type /Action /S /URI /URI ")
+        write_pdf_literal_string(out, ann.url)
+        out.write(" >>")
+    } else if ann.kind == AnnotKind.link_dest {
+        out.write(" /Dest ")
+        write_pdf_literal_string(out, ann.dest_name)
+    } else {
+        let target_idx = ann.target_page - 1
+        let target_page = body_pages[target_idx]
+        out.write(" /Dest [")
+        out.write_uint_ascii(page_obj_ids[target_idx])
+        out.write(" 0 R /XYZ null ")
+        write_pdf_num(out, target_page.pdf_y(ann.target_y))
+        out.write(" null]")
+    }
+    out.write(" >>\nendobj\n")
+}
+
+fn emit_shadings(sw: PdfStreamWriter, offsets: Array[uint], shadings: Array[ShadingEntry], sh_ids: Array[uint]) !Error {
+    let out = sw.scratch
+    let si: uint = 0
+    while si < shadings.length {
+        let sh = shadings[si]
+        let oid = sh_ids[si]
+        sw.record_offset(offsets, oid) !>
+        out.write_uint_ascii(oid)
+        out.write(" 0 obj\n<< /ShadingType ")
+        out.write_uint_ascii(sh.kind.to(uint))
+        out.write(sh.is_cmyk ? " /ColorSpace /DeviceCMYK /Coords [" : " /ColorSpace /DeviceRGB /Coords [")
+        write_pdf_num(out, sh.x1)
+        out.write_byte(' ')
+        write_pdf_num(out, sh.y1)
+        out.write_byte(' ')
+        if sh.kind == ShadingKind.radial {
+            write_pdf_num(out, sh.r1)
+            out.write_byte(' ')
+        }
+        write_pdf_num(out, sh.x2)
+        out.write_byte(' ')
+        write_pdf_num(out, sh.y2)
+        if sh.kind == ShadingKind.radial {
+            out.write_byte(' ')
+            write_pdf_num(out, sh.r2)
+        }
+        out.write("] /Extend [")
+        out.write(sh.extend_start ? "true " : "false ")
+        out.write(sh.extend_end ? "true]" : "false]")
+        out.write(" /Function ")
+        write_gradient_function(out, sh.stops, sh.is_cmyk)
+        out.write(" >>\nendobj\n")
+        si++
+    }
+}
+
+fn write_gradient_color_array(out: ByteBuffer, c: Color, is_cmyk: bool) {
+    out.write_byte('[')
+    if is_cmyk {
+        write_pdf_num(out, clamp01(c.c)); out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.m)); out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.y)); out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.k))
+    } else {
+        write_pdf_num(out, clamp01(c.r)); out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.g)); out.write_byte(' ')
+        write_pdf_num(out, clamp01(c.b))
+    }
+    out.write_byte(']')
+}
+
+fn write_gradient_function(out: ByteBuffer, raw_stops: Array[ColorStop], is_cmyk: bool) {
+    // Sort a local copy by stop offset ascending
+    let stops = Array[ColorStop]{}
+    each raw_stops as s { stops.append(s) }
+    let i: uint = 1
+    while i < stops.length {
+        let cur = stops[i]
+        let j = i
+        while j > 0 && stops[j - 1].offset > cur.offset {
+            stops[j] = stops[j - 1]
+            j--
+        }
+        stops[j] = cur
+        i++
+    }
+
+    if stops.length <= 2 {
+        out.write("<< /FunctionType 2 /Domain [0 1] /C0 ")
+        write_gradient_color_array(out, stops[0].color, is_cmyk)
+        out.write(" /C1 ")
+        write_gradient_color_array(out, stops[stops.length - 1].color, is_cmyk)
+        out.write(" /N 1 >>")
+        return
+    }
+
+    // Type 3 stitching function combining n-1 linear Type 2 segments
+    out.write("<< /FunctionType 3 /Domain [0 1] /Functions [")
+    let n_segs = stops.length - 1
+    i = 0
+    while i < n_segs {
+        if i > 0 : out.write_byte(' ')
+        out.write("<< /FunctionType 2 /Domain [0 1] /C0 ")
+        write_gradient_color_array(out, stops[i].color, is_cmyk)
+        out.write(" /C1 ")
+        write_gradient_color_array(out, stops[i + 1].color, is_cmyk)
+        out.write(" /N 1 >>")
+        i++
+    }
+    out.write("] /Bounds [")
+    i = 1
+    while i < n_segs {
+        if i > 1 : out.write_byte(' ')
+        write_pdf_num(out, stops[i].offset)
+        i++
+    }
+    out.write("] /Encode [")
+    i = 0
+    while i < n_segs {
+        if i > 0 : out.write_byte(' ')
+        out.write("0 1")
+        i++
+    }
+    out.write("] >>")
+}
+
+fn emit_attachment_objects(sw: PdfStreamWriter, offsets: Array[uint], att: AttachmentEntry, ids: AttachObjIds, use_compress: bool) !Error {
+    let out = sw.scratch
+    // 1. EmbeddedFile stream
+    sw.record_offset(offsets, ids.stream_id) !>
+    out.write_uint_ascii(ids.stream_id)
+    out.write(" 0 obj\n<< /Type /EmbeddedFile /Subtype /")
+    write_pdf_escaped_name(out, att.mime_type)
+    out.write(" /Params << /Size ")
+    out.write_uint_ascii(att.data.length)
+    out.write(" >>")
+    if use_compress {
+        let compressed = compress.compress(att.data, compress.Format.zlib)
+        out.write(" /Filter /FlateDecode /Length ")
+        out.write_uint_ascii(compressed.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(compressed) !>
+    } else {
+        out.write(" /Length ")
+        out.write_uint_ascii(att.data.length)
+        out.write(" >>\nstream\n")
+        sw.write_raw(att.data) !>
+    }
+    out.write("\nendstream\nendobj\n")
+
+    // 2. Filespec dictionary
+    sw.record_offset(offsets, ids.filespec_id) !>
+    out.write_uint_ascii(ids.filespec_id)
+    out.write(" 0 obj\n<< /Type /Filespec /F ")
+    write_pdf_literal_string(out, att.name)
+    out.write(" /UF ")
+    write_pdf_text_string(out, att.name)
+    if att.description.length > 0 {
+        out.write(" /Desc ")
+        write_pdf_text_string(out, att.description)
+    }
+    out.write(" /EF << /F ")
+    out.write_uint_ascii(ids.stream_id)
+    out.write(" 0 R >> >>\nendobj\n")
+    sw.flush() !>
+}
+
+fn write_pdf_escaped_name(out: ByteBuffer, s: String) {
+    let hex = "0123456789ABCDEF"
+    let i: uint = 0
+    while i < s.length {
+        let c = s[i]
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '+'
+        if safe {
+            out.write_byte(c)
+        } else {
+            out.write_byte('#')
+            out.write_byte(hex[((c >> 4) & 0xF).to(uint)])
+            out.write_byte(hex[(c & 0xF).to(uint)])
+        }
+        i++
+    }
+}
+
+fn sort_destinations(dests: Array[NamedDestination]) {
+    let i: uint = 1
+    while i < dests.length {
+        let cur = dests[i]
+        let j = i
+        while j > 0 && dests[j - 1].name > cur.name {
+            dests[j] = dests[j - 1]
+            j--
+        }
+        dests[j] = cur
+        i++
+    }
+}
+
+fn sort_attachments(atts: Array[AttachmentEntry]) {
+    let i: uint = 1
+    while i < atts.length {
+        let cur = atts[i]
+        let j = i
+        while j > 0 && atts[j - 1].name > cur.name {
+            atts[j] = atts[j - 1]
+            j--
+        }
+        atts[j] = cur
+        i++
     }
 }
 
@@ -814,14 +1368,21 @@ fn emit_image_objects(sw: PdfStreamWriter, offsets: Array[uint], img: ImageEntry
     sw.flush() !>
 }
 
-fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: FontRef, ids: CustomFontObjIds, use_compress: bool) !Error {
+fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: FontRef, ids: CustomFontObjIds, use_compress: bool, use_subset: bool) !Error {
     let out = sw.scratch
+    let ttf_bytes = font.raw_ttf
+    let base_name = font.name
+    if use_subset {
+        let sub_bytes, sub_name = build_ttf_subset(font)
+        ttf_bytes = sub_bytes
+        base_name = sub_name
+    }
 
     // 1. Type0 Font object
     sw.record_offset(offsets, ids.type0_id) !>
     out.write_uint_ascii(ids.type0_id)
     out.write(" 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /")
-    out.write(font.name)
+    out.write(base_name)
     out.write(" /Encoding /Identity-H /DescendantFonts [")
     out.write_uint_ascii(ids.cid_id)
     out.write(" 0 R] /ToUnicode ")
@@ -832,7 +1393,7 @@ fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: F
     sw.record_offset(offsets, ids.cid_id) !>
     out.write_uint_ascii(ids.cid_id)
     out.write(" 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /")
-    out.write(font.name)
+    out.write(base_name)
     out.write(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
     out.write_uint_ascii(ids.desc_id)
     out.write(" 0 R /DW ")
@@ -847,7 +1408,7 @@ fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: F
     sw.record_offset(offsets, ids.desc_id) !>
     out.write_uint_ascii(ids.desc_id)
     out.write(" 0 obj\n<< /Type /FontDescriptor /FontName /")
-    out.write(font.name)
+    out.write(base_name)
     out.write(" /Flags ")
     out.write_uint_ascii(font.flags)
     out.write(" /FontBBox [")
@@ -876,18 +1437,18 @@ fn emit_truetype_font_objects(sw: PdfStreamWriter, offsets: Array[uint], font: F
     sw.record_offset(offsets, ids.stream_id) !>
     out.write_uint_ascii(ids.stream_id)
     out.write(" 0 obj\n<< /Length1 ")
-    out.write_uint_ascii(font.raw_ttf.length)
+    out.write_uint_ascii(ttf_bytes.length)
     if use_compress {
-        let compressed = compress.compress(font.raw_ttf, compress.Format.zlib)
+        let compressed = compress.compress(ttf_bytes, compress.Format.zlib)
         out.write(" /Filter /FlateDecode /Length ")
         out.write_uint_ascii(compressed.length)
         out.write(" >>\nstream\n")
         sw.write_raw(compressed) !>
     } else {
         out.write(" /Length ")
-        out.write_uint_ascii(font.raw_ttf.length)
+        out.write_uint_ascii(ttf_bytes.length)
         out.write(" >>\nstream\n")
-        sw.write_raw(font.raw_ttf) !>
+        sw.write_raw(ttf_bytes) !>
     }
     out.write("\nendstream\nendobj\n")
 
@@ -1056,6 +1617,16 @@ fn write_hex_u64(out: ByteBuffer, v: u64) {
     while shift >= 0 {
         out.write_byte(hex[((v >> shift.to(u64)) & 0xF).to(uint)])
         shift -= 4
+    }
+}
+
+fn render_background(doc: Document, page: Page, page_num: uint, total_pages: uint) {
+    let bcb = doc.background
+    if isset(bcb) {
+        bcb(page, page_num, total_pages)
+    }
+    if doc.watermark_text.length > 0 {
+        page.watermark(doc.watermark_text, doc.watermark_options)
     }
 }
 

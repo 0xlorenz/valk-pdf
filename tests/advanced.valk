@@ -1,0 +1,643 @@
+use pdf
+use valk.compress
+use valk.fs
+
+// Builds a complete synthetic TrueType (.ttf) with glyf, loca, composite glyph, filler glyphs, and kern table.
+fn make_subsettable_ttf(long_loca: bool (false)) String {
+    // Glyphs:
+    // GID 0: .notdef (simple 12-byte glyph)
+    // GID 1: ' ' (empty glyph)
+    // GID 2: 'A' (U+0041, width 700, simple 20-byte glyph)
+    // GID 3: 'V' (U+0056, width 680, simple 20-byte glyph)
+    // GID 4: 'É' (U+00C9, width 700, COMPOSITE referencing GID 2 + GID 5)
+    // GID 5: acute accent component (no cmap entry, only referenced by composite GID 4!)
+    // GID 6..35: 30 unused filler glyphs (120 bytes each = 3600 bytes of bloat to strip via subsetting!)
+    let num_glyphs: u16 = 36
+
+    // Build glyf & loca
+    let glyf = ByteBuffer.new(4096)
+    let offsets = Array[uint]{}
+
+    let g: uint = 0
+    while g < num_glyphs.to(uint) {
+        offsets.append(glyf.length)
+        if g == 0 {
+            // Simple glyph header (numberOfContours=1) + 2 bytes dummy
+            glyf.write_u16_be(1)
+            glyf.write_u16_be(0); glyf.write_u16_be(0); glyf.write_u16_be(500); glyf.write_u16_be(700)
+            glyf.write_u16_be(0)
+        } else if g == 1 {
+            // Space: empty glyph (0 bytes)
+        } else if g == 2 || g == 3 || g == 5 {
+            // Simple 20-byte glyph
+            glyf.write_u16_be(1)
+            glyf.write_u16_be(0); glyf.write_u16_be(0); glyf.write_u16_be(600); glyf.write_u16_be(700)
+            glyf.fill(0x11 + g.to(u8), 10)
+        } else if g == 4 {
+            // Composite glyph: numberOfContours = -1 (0xFFFF), referencing GID 2 and GID 5
+            glyf.write_u16_be(0xFFFF)
+            glyf.write_u16_be(0); glyf.write_u16_be(0); glyf.write_u16_be(700); glyf.write_u16_be(850)
+            // Component 1: MORE_COMPONENTS (0x0020), GID 2, arg1=0, arg2=0 (byte args)
+            glyf.write_u16_be(0x0020)
+            glyf.write_u16_be(2)
+            glyf.write_byte(0); glyf.write_byte(0)
+            // Component 2: flags=0 (last), GID 5, arg1=0, arg2=10
+            glyf.write_u16_be(0x0000)
+            glyf.write_u16_be(5)
+            glyf.write_byte(0); glyf.write_byte(10)
+        } else {
+            // Unused filler glyph (120 bytes)
+            glyf.write_u16_be(1)
+            glyf.write_u16_be(0); glyf.write_u16_be(0); glyf.write_u16_be(500); glyf.write_u16_be(700)
+            glyf.fill(0x55, 110)
+        }
+        // Pad each glyph to 4 bytes (required for short loca even-offset alignment)
+        let rem = glyf.length % 4
+        if rem > 0 : glyf.fill(0, 4 - rem)
+        g++
+    }
+    offsets.append(glyf.length)
+
+    let loca = ByteBuffer.new((num_glyphs.to(uint) + 1) * 4)
+    each offsets as off {
+        if long_loca {
+            loca.write_u32_be(off.to(u32))
+        } else {
+            loca.write_u16_be((off / 2).to(u16))
+        }
+    }
+
+    // 'head' (54 bytes)
+    let head = ByteBuffer.new(54)
+    head.write_u32_be(0x00010000)
+    head.write_u32_be(0x00010000)
+    head.write_u32_be(0)
+    head.write_u32_be(0x5F0F3CF5)
+    head.write_u16_be(0)
+    head.write_u16_be(1000)
+    head.write_u64_be(0)
+    head.write_u64_be(0)
+    head.write_u16_be(0)
+    head.write_u16_be(0xFF38)
+    head.write_u16_be(1000)
+    head.write_u16_be(800)
+    head.write_u16_be(0)
+    head.write_u16_be(8)
+    head.write_u16_be(2)
+    head.write_u16_be(long_loca ? 1 : 0) // indexToLocFormat
+    head.write_u16_be(0)
+
+    // 'hhea' (36 bytes)
+    let hhea = ByteBuffer.new(36)
+    hhea.write_u32_be(0x00010000)
+    hhea.write_u16_be(800)
+    hhea.write_u16_be(0xFF38)
+    hhea.write_u16_be(0)
+    hhea.write_u16_be(1000)
+    hhea.fill(0, 22)
+    hhea.write_u16_be(num_glyphs)
+
+    // 'maxp' (6 bytes)
+    let maxp = ByteBuffer.new(6)
+    maxp.write_u32_be(0x00005000)
+    maxp.write_u16_be(num_glyphs)
+
+    // 'hmtx'
+    let hmtx = ByteBuffer.new(num_glyphs.to(uint) * 4)
+    g = 0
+    while g < num_glyphs.to(uint) {
+        let w: u16 = 500
+        if g == 1 : w = 300
+        else if g == 2 : w = 700
+        else if g == 3 : w = 680
+        else if g == 4 : w = 700
+        hmtx.write_u16_be(w)
+        hmtx.write_u16_be(0)
+        g++
+    }
+
+    // 'post' (32 bytes)
+    let post = ByteBuffer.new(32)
+    post.write_u32_be(0x00030000)
+    post.fill(0, 28)
+
+    // 'name' -> "SubsetTestTTF"
+    let ps_name = "SubsetTestTTF"
+    let name_tbl = ByteBuffer.new(40)
+    name_tbl.write_u16_be(0)
+    name_tbl.write_u16_be(1)
+    name_tbl.write_u16_be(18)
+    name_tbl.write_u16_be(1); name_tbl.write_u16_be(0); name_tbl.write_u16_be(0)
+    name_tbl.write_u16_be(6)
+    name_tbl.write_u16_be(ps_name.length.to(u16))
+    name_tbl.write_u16_be(0)
+    name_tbl.write(ps_name)
+
+    // 'cmap' Format 12: space->1, A->2, V->3, É(0xC9)->4
+    let cmap = ByteBuffer.new(128)
+    cmap.write_u16_be(0)
+    cmap.write_u16_be(1)
+    cmap.write_u16_be(3); cmap.write_u16_be(10); cmap.write_u32_be(12)
+    cmap.write_u16_be(12); cmap.write_u16_be(0)
+    cmap.write_u32_be(16 + 4 * 12)
+    cmap.write_u32_be(0)
+    cmap.write_u32_be(4)
+    cmap.write_u32_be(0x20); cmap.write_u32_be(0x20); cmap.write_u32_be(1)
+    cmap.write_u32_be(0x41); cmap.write_u32_be(0x41); cmap.write_u32_be(2)
+    cmap.write_u32_be(0x56); cmap.write_u32_be(0x56); cmap.write_u32_be(3)
+    cmap.write_u32_be(0xC9); cmap.write_u32_be(0xC9); cmap.write_u32_be(4)
+
+    // 'kern' Format 0 (Microsoft version 0): (A=2, V=3) -> -80, (V=3, A=2) -> -60
+    let kern = ByteBuffer.new(48)
+    kern.write_u16_be(0) // version 0
+    kern.write_u16_be(1) // nTables = 1
+    // Subtable header (6 bytes)
+    kern.write_u16_be(0)      // subtable version
+    kern.write_u16_be(6 + 8 + 12) // length = 26
+    kern.write_u16_be(0x0001) // format 0, horizontal
+    // Format 0 header (8 bytes)
+    kern.write_u16_be(2)  // nPairs = 2
+    kern.write_u16_be(12) // searchRange
+    kern.write_u16_be(1)  // entrySelector
+    kern.write_u16_be(0)  // rangeShift
+    // Pairs sorted by (left<<16)|right
+    kern.write_u16_be(2); kern.write_u16_be(3); kern.write_u16_be((-80).to(u16))
+    kern.write_u16_be(3); kern.write_u16_be(2); kern.write_u16_be((-60).to(u16))
+
+    // Assemble SFNT with 10 tables sorted by tag
+    let tags = Array[String]{ "cmap", "glyf", "head", "hhea", "hmtx", "kern", "loca", "maxp", "name", "post" }
+    let bodies = Array[String]{
+        cmap.into_string(),
+        glyf.into_string(),
+        head.into_string(),
+        hhea.into_string(),
+        hmtx.into_string(),
+        kern.into_string(),
+        loca.into_string(),
+        maxp.into_string(),
+        name_tbl.into_string(),
+        post.into_string()
+    }
+
+    let out = ByteBuffer.new(4096)
+    let n = tags.length
+    out.write_u32_be(0x00010000)
+    out.write_u16_be(n.to(u16))
+    out.write_u16_be(128)
+    out.write_u16_be(3)
+    out.write_u16_be((n * 16 - 128).to(u16))
+
+    let data_off: uint = 12 + n * 16
+    let i: uint = 0
+    while i < n {
+        out.write(tags[i])
+        out.write_u32_be(0)
+        out.write_u32_be(data_off.to(u32))
+        out.write_u32_be(bodies[i].length.to(u32))
+        data_off += (bodies[i].length + 3) & ~3
+        i++
+    }
+    i = 0
+    while i < n {
+        out.write(bodies[i])
+        let rem = bodies[i].length % 4
+        if rem > 0 : out.fill(0, 4 - rem)
+        i++
+    }
+    return out.into_string()
+}
+
+test "TrueType kerning (kern Format 0) and TrueType font subsetting with composite glyphs" {
+    let raw_ttf = make_subsettable_ttf(false)
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false, subset_fonts: true })
+    let font = doc.embed_font(raw_ttf) ! { assert(false) return }
+
+    // Kerning lookup & width calculation
+    assert(font.has_kerning())
+    assert(font.kerning(2, 3) == -80)
+    assert(font.kerning(3, 2) == -60)
+    assert(font.kerning(2, 2) == 0)
+
+    // "AV" at 10pt: 700 + 680 - 80 = 1300 -> 13.0pt (with kerning) vs 13.8pt (without kerning)
+    let av_kern = font.measure_text("AV", 10.0)
+    assert(av_kern > 12.99 && av_kern < 13.01)
+    let av_nokern = pdf.measure_text_style("AV", pdf.TextStyle { custom_font: font, size: 10.0, kerning: false })
+    assert(av_nokern > 13.79 && av_nokern < 13.81)
+
+    let page = doc.add_page()
+    // Draw "AV É" (triggers kerning on AV and composite glyph É -> GID 4 -> GID 2 + GID 5)
+    page.text(40.0, 40.0, "AV É", pdf.TextStyle { custom_font: font, size: 12.0 })
+    page.text(40.0, 60.0, "AV", pdf.TextStyle { custom_font: font, size: 12.0, kerning: false })
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+
+    // Kerned run emits TJ with +80 adjustment (opposite of TTF -80)
+    assert(bytes.contains("[<0002> 80 <000300010004>] TJ\n"))
+    // Non-kerned run emits plain Tj
+    assert(bytes.contains("<00020003> Tj\n"))
+
+    // Subsetted font has 6-letter ABCDEF+SubsetTestTTF tag and dramatically smaller /Length1!
+    assert(bytes.contains("+SubsetTestTTF"))
+    let l1_marker = "/Length1 "
+    let l1_pos = bytes.index_of(l1_marker) !!
+    let l1_end = bytes.index_of(" /Length ", l1_pos) !!
+    let sub_len = parse_uint_dec(bytes.range(l1_pos + l1_marker.length, l1_end - (l1_pos + l1_marker.length)))
+    // Raw TTF has 3600+ bytes of unused glyphs; subsetted TTF must be less than a third the size!
+    assert(sub_len < raw_ttf.length / 2)
+    assert(sub_len > 100)
+
+    // Extract raw subsetted FontFile2 bytes and verify SFNT header, checksum, trimmed maxp (6 glyphs), and composite component GID 5!
+    let stream_start = bytes.index_of(" >>\nstream\n", l1_end) !! + " >>\nstream\n".length
+    let sub_ttf = bytes.range(stream_start, sub_len)
+    assert(sub_ttf[0] == 0x00 && sub_ttf[1] == 0x01 && sub_ttf[2] == 0x00 && sub_ttf[3] == 0x00)
+    // Verify whole-font SFNT checksum == 0xB1B0AFBA
+    let csum: u32 = 0
+    let ci: uint = 0
+    while ci + 4 <= sub_ttf.length {
+        let w = (sub_ttf[ci].to(u32) << 24)
+            | (sub_ttf[ci + 1].to(u32) << 16)
+            | (sub_ttf[ci + 2].to(u32) << 8)
+            | sub_ttf[ci + 3].to(u32)
+        csum += w
+        ci += 4
+    }
+    assert(csum == 0xB1B0AFBA)
+    // Composite glyph GID 4 referenced GID 5 (filled with 0x16); verify GID 5 bytes survived subsetting while filler 0x55 was stripped!
+    assert(sub_ttf.contains([u8]{ 0x16, 0x16, 0x16, 0x16 }.to_string()))
+    assert(!sub_ttf.contains([u8]{ 0x55, 0x55, 0x55, 0x55 }.to_string()))
+
+    // Compare against subset_fonts: false (embeds full raw_ttf)
+    doc.subset_fonts = false
+    let full_bytes = doc.to_bytes()
+    verify_pdf_structure(full_bytes)
+    assert(!full_bytes.contains("+SubsetTestTTF"))
+    assert(full_bytes.contains("/BaseFont /SubsetTestTTF"))
+    assert(full_bytes.contains("/Length1 " + raw_ttf.length))
+
+    // Also test long loca (indexToLocFormat = 1) subsetting
+    let long_ttf = make_subsettable_ttf(true)
+    let doc2 = pdf.Document.new(pdf.DocumentOptions { compress: true, subset_fonts: true })
+    let font2 = doc2.embed_font(long_ttf) ! { assert(false) return }
+    doc2.add_page().text(40.0, 40.0, "AÉ", pdf.TextStyle { custom_font: font2, size: 11.0 })
+    let bytes2 = doc2.to_bytes()
+    verify_pdf_structure(bytes2)
+    assert(bytes2.contains("+SubsetTestTTF"))
+}
+
+test "Page rotation, B4/B5/Executive sizes, background underlay, and watermarks" {
+    assert(pdf.PageSize.b4().width == 708.66)
+    assert(pdf.PageSize.b5().width == 498.90)
+    assert(pdf.PageSize.executive().width == 522.0)
+
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        compress: false
+        watermark_text: "CONFIDENTIAL"
+        watermark_options: pdf.WatermarkOptions {
+            size: 48.0
+            opacity: 0.2
+            angle: -45.0
+        }
+        background: fn(bg: pdf.Page, num: uint, total: uint) {
+            let _ = num
+            let _ = total
+            bg.filled_rect(0.0, 0.0, bg.width, 20.0, pdf.Color.hex(0xF1F5F9), 0.4)
+        }
+        footer_text: "Page {page}/{pages}"
+    })
+
+    let p1 = doc.add_page(pdf.PageSize.a4(), 90)
+    assert(p1.rotation == 90)
+    p1.filled_rect(40.0, 40.0, 80.0, 40.0, pdf.Color.blue(), 0.7)
+    p1.text(40.0, 100.0, "Body Content")
+
+    let p2 = doc.add_page(pdf.PageSize.letter())
+    p2.set_rotation(270)
+    assert(p2.rotation == 270)
+    p2.set_rotation(45) // invalid rotation normalizes to 0
+    assert(p2.rotation == 0)
+    p2.set_rotation(180)
+    p2.watermark("DRAFT", pdf.WatermarkOptions { opacity: 0.15 })
+
+    let b1 = doc.to_bytes()
+    let b2 = doc.to_bytes()
+    assert(b1 == b2) // Idempotent!
+    verify_pdf_structure(b1)
+
+    assert(b1.contains("/Rotate 90"))
+    assert(b1.contains("/Rotate 180"))
+    assert(b1.contains("(CONFIDENTIAL) Tj"))
+    assert(b1.contains("(DRAFT) Tj"))
+    // Three content streams per page: [bg body ov]
+    assert(b1.contains("/Contents ["))
+    // Non-colliding ExtGState IDs across body (/GS1 0.7) and background (/GS2 0.4, /GS3 0.2)
+    assert(b1.contains("/GS1 gs\n"))
+    assert(b1.contains("/GS2 gs\n"))
+    assert(b1.contains("/GS3 gs\n"))
+}
+
+test "DeviceGray operators, miter_limit, Path shapes, and Linear & Radial Gradients" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let page = doc.add_page(pdf.PageSize.custom(400.0, 400.0))
+
+    // DeviceGray fill (g) & stroke (G) + miter_limit (M)
+    let p = pdf.Path.new()
+        .rounded_rect(20.0, 20.0, 100.0, 50.0, 8.0)
+        .circle(200.0, 50.0, 20.0)
+        .ellipse(280.0, 50.0, 30.0, 15.0)
+    page.path(p, pdf.DrawStyle {
+        fill_color: pdf.Color.gray(0.8)
+        stroke_color: pdf.Color.gray(0.2)
+        line_width: 1.5
+        miter_limit: 4.0
+    })
+
+    // 2-stop linear gradient on rect
+    let lg = pdf.LinearGradient.new(20.0, 100.0, 220.0, 100.0, pdf.Color.blue(), pdf.Color.green())
+    page.fill_linear_gradient(20.0, 100.0, 200.0, 60.0, lg, 0.9)
+
+    // 3-stop radial gradient on custom path (triggers Type 3 stitching function!)
+    let rg = pdf.RadialGradient {
+        x1: 120.0, y1: 240.0, r1: 5.0
+        x2: 120.0, y2: 240.0, r2: 60.0
+        stops: Array[pdf.ColorStop]{
+            pdf.ColorStop.new(0.0, pdf.Color.white()),
+            pdf.ColorStop.new(0.5, pdf.Color.blue()),
+            pdf.ColorStop.new(1.0, pdf.Color.black())
+        }
+    }
+    let circle_path = pdf.Path.new().circle(120.0, 240.0, 60.0)
+    page.fill_path_radial_gradient(circle_path, rg)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("0.8 g\n"))
+    assert(bytes.contains("0.2 G\n"))
+    assert(bytes.contains("4 M\n"))
+    assert(bytes.contains("/ShadingType 2 /ColorSpace /DeviceRGB"))
+    assert(bytes.contains("/ShadingType 3 /ColorSpace /DeviceRGB"))
+    assert(bytes.contains("/FunctionType 2"))
+    assert(bytes.contains("/FunctionType 3"))
+    assert(bytes.contains("/Bounds [0.5]"))
+    assert(bytes.contains("/Shading << /Sh1 "))
+    assert(bytes.contains("/Sh1 sh\n"))
+    assert(bytes.contains("/Sh2 sh\n"))
+}
+
+test "Image deduplication, auto-detect embed_image, and image_cover" {
+    let doc = pdf.Document.new(pdf.DocumentOptions { compress: false })
+    let jpg = make_minimal_jpeg(100, 50, 3)
+    let png = build_png(2, 2, 8, 2, [u8]{ 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 0 })
+
+    // Embedding the same JPEG twice returns the exact same ImageRef ID (deduplicated!)
+    let j1 = doc.embed_jpeg(jpg) ! { assert(false) return }
+    let j2 = doc.embed_image(jpg) ! { assert(false) return }
+    assert(j1.id == j2.id)
+
+    // Auto-detect PNG + dedup
+    let p1 = doc.embed_image(png) ! { assert(false) return }
+    let p2 = doc.embed_png(png) ! { assert(false) return }
+    assert(p1.id == p2.id)
+    assert(p1.id != j1.id)
+
+    // Auto-detect file helper
+    let tmp = "/tmp/valk_pdf_auto_img.png"
+    fs.write(tmp, png) ! { assert(false) return }
+    let p3 = doc.embed_image_file(tmp) ! { assert(false) return }
+    fs.delete_file(tmp) ! {}
+    assert(p3.id == p1.id)
+
+    // Raw pixel dedup
+    let px = [u8]{ 10, 20, 30, 40, 50, 60 }
+    let r1 = doc.embed_pixels(2, 1, 3, px) ! { assert(false) return }
+    let r2 = doc.embed_pixels(2, 1, 3, px) ! { assert(false) return }
+    assert(r1.id == r2.id)
+
+    // Unknown format rejected cleanly
+    let bad_fmt = false
+    doc.embed_image("GIF89a......") ! {
+        assert(match E : bool { .invalid_image(_) => true default => false })
+        bad_fmt = true
+    }
+    assert(bad_fmt)
+
+    let page = doc.add_page()
+    page.image_cover(j1, 40.0, 40.0, 60.0, 60.0)
+    doc.image_cover(p1, 80.0, 40.0, pdf.TextAlign.center)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("re W n\n"))
+    assert(bytes.contains("/Im1 "))
+    assert(bytes.contains("/Im2 "))
+    assert(!bytes.contains("/Im4 "))
+}
+
+test "FontFamily, Span.code/page_link/dest_link, nested lists, code blocks, callouts, keep_together, and multi-column flow" {
+    let fam = pdf.FontFamily.times()
+    assert(fam.bold_style(12.0).font == pdf.Font.times_bold)
+    assert(fam.italic_style(12.0).font == pdf.Font.times_italic)
+
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(420.0, 340.0)
+        margins: pdf.Margins.uniform(28.0)
+        compress: false
+    })
+
+    // Rich inline code + background pill + dest_link
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.plain("Run "),
+        pdf.Span.code("valk build --test"),
+        pdf.Span.plain(" or jump to "),
+        pdf.Span.dest_link("Appendix A", "appendix-a"),
+        pdf.Span.plain(" or "),
+        pdf.Span.page_link("page 1", 1)
+    })
+
+    // Nested list (3 levels, mixed ordered/unordered)
+    doc.nested_list(Array[pdf.ListItem]{
+        pdf.ListItem.new("Top level item", Array[pdf.ListItem]{
+            pdf.ListItem.new("Nested child A", Array[pdf.ListItem]{
+                pdf.ListItem.new("Deep grandchild")
+            }),
+            pdf.ListItem.new("Nested child B")
+        }, true),
+        pdf.ListItem.new("Second top item")
+    }, false)
+
+    // Code block with title, line numbers, preserved indentation
+    doc.code_block("fn main() {\n    let x = 42\n    println(x)\n}", pdf.CodeBlockOptions {
+        title: "example.valk"
+        line_numbers: true
+    })
+
+    // Callout presets (tip + rich warning)
+    doc.callout("Always verify PDF xref tables in automated tests.", "Pro Tip", pdf.CalloutOptions.tip())
+    doc.callout_rich(Array[pdf.Span]{
+        pdf.Span.plain("Check "),
+        pdf.Span.code("compress: true"),
+        pdf.Span.plain(" for compact production PDFs.")
+    }, "Note", pdf.CalloutOptions.warning())
+
+    // keep_together near bottom of page rolls back and keeps block intact on next page
+    doc.page_break()
+    let kt_start_page = doc.current_page().number
+    doc.cursor_y = doc.content_bottom() - 20.0 // only 20pt left!
+    doc.keep_together(fn(d: pdf.Document) {
+        d.heading("Kept Together Title", 3)
+        d.paragraph("Line one of kept block.\nLine two of kept block.\nLine three of kept block.")
+    })
+    assert(doc.current_page().number == kt_start_page + 1)
+
+    // Multi-column layout: 2 columns flowing on the same page
+    doc.page_break()
+    let mc_page = doc.current_page().number
+    doc.begin_columns(2, 16.0)
+    let col1_x = doc.content_left()
+    doc.paragraph("Column one content.")
+    doc.next_column()
+    let col2_x = doc.content_left()
+    assert(col2_x > col1_x + 100.0)
+    assert(doc.current_page().number == mc_page)
+    doc.paragraph("Column two content.")
+    doc.end_columns()
+    assert(doc.content_left() == col1_x)
+
+    // Register forward destination referenced on page 1
+    doc.add_destination("appendix-a")
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(valk) Tj"))
+    assert(bytes.contains("(build) Tj"))
+    assert(bytes.contains("(--test) Tj"))
+    assert(bytes.contains("(Deep grandchild) Tj"))
+    assert(bytes.contains("(example.valk) Tj"))
+    assert(bytes.contains("(    let x = 42) Tj"))
+    assert(bytes.contains("(Pro Tip) Tj"))
+    assert(bytes.contains("(Kept Together Title) Tj"))
+    assert(bytes.contains("(Column two content.) Tj"))
+    assert(bytes.contains("/Dests << /Names [(appendix-a) ["))
+    assert(bytes.contains("/Dest (appendix-a)"))
+}
+
+test "Tables: percentage & auto column widths, rowspan, colspan, and VerticalAlign" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(460.0, 260.0)
+        margins: pdf.Margins.uniform(30.0)
+        compress: false
+    })
+
+    // 1. Mixed percent + auto + proportional columns
+    pdf.Table.new()
+        .column_auto("ID", pdf.TextAlign.right)
+        .column_percent("Name", 40.0, pdf.TextAlign.left)
+        .column("Notes", 0.0, 1.0, pdf.TextAlign.left)
+        .cell_valign(pdf.VerticalAlign.middle)
+        .row(Array[String]{ "101", "Alpha", "Auto-sized ID + 40% Name + proportional Notes" })
+        .row(Array[String]{ "202", "Beta", "Second row" })
+        .render(doc)
+
+    // 2. Table with rowspan + colspan + middle/bottom vertical align + page break
+    let tbl = pdf.Table.new()
+        .column("Group", 90.0)
+        .column("Metric", 130.0)
+        .column("Value", 0.0, 1.0, pdf.TextAlign.right)
+        .styled_row(Array[pdf.Cell]{
+            pdf.Cell.new("Revenue", pdf.TextAlign.center, 1, null, pdf.Color.hex(0xEFF6FF), 3, pdf.VerticalAlign.middle),
+            pdf.Cell.new("Q1"),
+            pdf.Cell.new("$120,000")
+        })
+        .row(Array[String]{ "Q2", "$145,000" })
+        .row(Array[String]{ "Q3", "$160,000" })
+        .styled_row(Array[pdf.Cell]{
+            pdf.Cell.new("Total", pdf.TextAlign.right, 2, null, pdf.Color.light_gray(), 1, pdf.VerticalAlign.bottom),
+            pdf.Cell.new("$425,000")
+        })
+    tbl.render(doc)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("(Revenue) Tj"))
+    assert(bytes.contains("(Q1) Tj"))
+    assert(bytes.contains("(Q2) Tj"))
+    assert(bytes.contains("(Q3) Tj"))
+    assert(bytes.contains("($425,000) Tj"))
+}
+
+test "Named destinations, sticky notes, highlight annotations, embedded file attachments, PageMode, and non-empty buffer append" {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        compress: true
+        page_mode: pdf.PageMode.use_attachments
+    })
+
+    let p1 = doc.add_page()
+    p1.text(50.0, 50.0, "Annotated Page")
+    p1.dest_link(50.0, 50.0, 100.0, 14.0, "sec-b")
+    p1.dest_link(50.0, 70.0, 100.0, 14.0, "missing-dest") // silently skipped so PDF stays valid
+    p1.note(180.0, 50.0, "Review this figure — café", "Reviewer", pdf.Color.hex(0xFACC15), true)
+    p1.highlight(50.0, 50.0, 100.0, 14.0, pdf.Color.hex(0xFEF08A), "Important phrase")
+
+    doc.add_page()
+    // Register destinations out of alphabetical order -> must be sorted in Name Tree!
+    doc.add_destination("sec-b", 2, 40.0)
+    doc.add_destination("sec-a", 1, 20.0)
+
+    // Attach files (in-memory + from disk) out of alphabetical order
+    let payload = "{\"invoice\":\"INV-42\",\"total\":6376.70}"
+    doc.attach_file("zebra.json", payload, "application/json", "Invoice JSON data") ! { assert(false) return }
+
+    let tmp_txt = "/tmp/valk_pdf_attach_test.txt"
+    fs.write(tmp_txt, "Attached plain text report.") ! { assert(false) return }
+    doc.attach_file_path(tmp_txt, "alpha.txt", "text/plain", "Summary notes") ! { assert(false) return }
+    fs.delete_file(tmp_txt) ! {}
+
+    // Empty attachment name rejected
+    let empty_err = false
+    doc.attach_file("", "x") ! {
+        assert(match E : bool { .invalid_argument(_) => true default => false })
+        empty_err = true
+    }
+    assert(empty_err)
+
+    let bytes = doc.to_bytes()
+    verify_pdf_structure(bytes)
+    assert(bytes.contains("/PageMode /UseAttachments"))
+    assert(bytes.contains("/Subtype /Text "))
+    assert(bytes.contains("/Open true"))
+    assert(bytes.contains("/Subtype /Highlight "))
+    assert(bytes.contains("/QuadPoints ["))
+    assert(bytes.contains("/Dest (sec-b)"))
+    assert(!bytes.contains("/Dest (missing-dest)"))
+
+    // Verify lexicographical sort in /Dests and /EmbeddedFiles Name Trees
+    let dest_a = bytes.index_of("(sec-a)") !!
+    let dest_b = bytes.index_of("(sec-b)", dest_a) !!
+    assert(dest_a < dest_b)
+
+    let att_a = bytes.index_of("(alpha.txt)") !!
+    let att_z = bytes.index_of("(zebra.json)", att_a) !!
+    assert(att_a < att_z)
+    assert(bytes.contains("/Type /EmbeddedFile /Subtype /application#2Fjson /Params << /Size " + payload.length + " >>"))
+    assert(bytes.contains("/Type /Filespec /F (zebra.json)"))
+
+    // Round-trip decompress the embedded JSON attachment stream via FlateDecode
+    let ef_pos = bytes.index_of("/Type /EmbeddedFile /Subtype /application#2Fjson") !!
+    let ef_len_key = "/Filter /FlateDecode /Length "
+    let ef_len_pos = bytes.index_of(ef_len_key, ef_pos) !!
+    let ef_len_start = ef_len_pos + ef_len_key.length
+    let ef_len_end = bytes.index_of(" >>\nstream\n", ef_len_start) !!
+    let ef_len = parse_uint_dec(bytes.range(ef_len_start, ef_len_end - ef_len_start))
+    let ef_data = bytes.range(ef_len_end + " >>\nstream\n".length, ef_len)
+    let ef_inflated = compress.decompress(ef_data, compress.Format.zlib) ! { assert(false) return }
+    assert(ef_inflated == payload)
+
+    // Verify write_to_buffer appending to a non-empty ByteBuffer produces a valid standalone PDF slice
+    let prefixed = ByteBuffer.new(64)
+    prefixed.write("PREFIX:")
+    let written = doc.write_to_buffer(prefixed) ! { assert(false) return }
+    assert(written == bytes.length)
+    let appended_pdf = prefixed.range(7, written)
+    assert(appended_pdf == bytes)
+    verify_pdf_structure(appended_pdf)
+}

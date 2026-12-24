@@ -1,17 +1,229 @@
+/// An item in a nested bulleted or numbered list (`Document.nested_list`).
++ struct ListItem {
+    /// Item text content.
+    + text: String ("")
+    /// Optional nested child items rendered with additional indentation.
+    + children: Array[ListItem] (.{})
+    /// Optional ordering override for `children` (`null` inherits parent list ordering).
+    + children_ordered: ?bool (null)
+
+    /// Creates a `ListItem` with optional nested `children`.
+    + static fn new(text: String, children: Array[ListItem] (.{}), children_ordered: ?bool (null)) ListItem {
+        return ListItem {
+            text: text
+            children: children
+            children_ordered: children_ordered
+        }
+    }
+}
+
+/// Configuration for styled monospace code blocks (`Document.code_block`).
++ struct CodeBlockOptions {
+    /// Code text style (defaults to 9pt Courier).
+    + style: TextStyle (TextStyle {
+        font: Font.courier
+        size: 9.0
+        color: Color.hex(0x0F172A)
+        line_height: 1.4
+    })
+    /// Optional header title/language label rendered above the code block.
+    + title: String ("")
+    /// Background fill color (`null` for transparent).
+    + bg_color: ?Color (Color.hex(0xF8FAFC))
+    /// Border stroke color (`null` disables border).
+    + border_color: ?Color (Color.hex(0xE2E8F0))
+    /// Border width in points.
+    + border_width: float (0.75)
+    /// Corner radius in points.
+    + border_radius: float (4.0)
+    /// Horizontal inner padding in points.
+    + padding_x: float (10.0)
+    /// Vertical inner padding in points.
+    + padding_y: float (8.0)
+    /// Displays right-aligned 1-based line numbers in a left gutter.
+    + line_numbers: bool (false)
+    /// Color for line numbers when `line_numbers` is `true`.
+    + line_number_color: Color (Color.hex(0x94A3B8))
+    /// Extra vertical spacing added below the code block in points.
+    + space_after: float (10.0)
+}
+
+/// Configuration for styled callout / notice boxes (`Document.callout`, `Document.callout_rich`).
++ struct CalloutOptions {
+    /// Background fill color.
+    + bg_color: Color (Color.hex(0xEFF6FF))
+    /// Optional outer border color (`null` for no outer border).
+    + border_color: ?Color (Color.hex(0xBFDBFE))
+    /// Accent vertical bar color on the left edge (`null` disables accent bar).
+    + accent_color: ?Color (Color.hex(0x2563EB))
+    /// Width of the left accent bar in points.
+    + accent_width: float (3.5)
+    /// Corner radius in points.
+    + border_radius: float (4.0)
+    /// Text style for the optional callout title.
+    + title_style: TextStyle (TextStyle {
+        font: Font.helvetica_bold
+        size: 10.5
+        color: Color.hex(0x1E3A8A)
+        line_height: 1.3
+    })
+    /// Text style for the body paragraph.
+    + body_style: TextStyle (TextStyle {
+        font: Font.helvetica
+        size: 10.0
+        color: Color.hex(0x1E293B)
+        line_height: 1.4
+    })
+    /// Horizontal inner padding in points.
+    + padding_x: float (12.0)
+    /// Vertical inner padding in points.
+    + padding_y: float (10.0)
+    /// Extra vertical spacing added below the callout in points.
+    + space_after: float (10.0)
+
+    /// Blue info callout preset.
+    + static fn info() CalloutOptions { return CalloutOptions{} }
+
+    /// Green tip/success callout preset.
+    + static fn tip() CalloutOptions {
+        return CalloutOptions {
+            bg_color: Color.hex(0xF0FDF4)
+            border_color: Color.hex(0xBBF7D0)
+            accent_color: Color.hex(0x16A34A)
+            title_style: TextStyle { font: Font.helvetica_bold, size: 10.5, color: Color.hex(0x14532D), line_height: 1.3 }
+        }
+    }
+
+    /// Amber warning callout preset.
+    + static fn warning() CalloutOptions {
+        return CalloutOptions {
+            bg_color: Color.hex(0xFFFBEB)
+            border_color: Color.hex(0xFDE68A)
+            accent_color: Color.hex(0xD97706)
+            title_style: TextStyle { font: Font.helvetica_bold, size: 10.5, color: Color.hex(0x78350F), line_height: 1.3 }
+        }
+    }
+
+    /// Red danger/error callout preset.
+    + static fn danger() CalloutOptions {
+        return CalloutOptions {
+            bg_color: Color.hex(0xFEF2F2)
+            border_color: Color.hex(0xFECACA)
+            accent_color: Color.hex(0xDC2626)
+            title_style: TextStyle { font: Font.helvetica_bold, size: 10.5, color: Color.hex(0x7F1D1D), line_height: 1.3 }
+        }
+    }
+}
+
 extend Document {
     /// Forces a page break, appending a new page and resetting `cursor_y` to `content_top()`.
     + fn page_break() Page {
         return this.add_page()
     }
 
-    /// Ensures at least `height` points remain on the current page, breaking to a new page if needed.
+    /// Ensures at least `height` points remain in the current column/page, advancing if needed.
     + fn ensure_space(height: float) Page {
         let page = this.current_page()
         let h = sanitize_non_neg(height)
-        if this.cursor_y + h > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
-            return this.add_page()
+        if this.cursor_y + h > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+            return this.advance_flow_column_or_page()
         }
         return page
+    }
+
+    /// Starts a multi-column flow region with `count` equal-width columns separated by `gap` points.
+    ///
+    /// Subsequent flow helpers (`heading`, `paragraph`, `rich_paragraph`, `list`, `image`, etc.)
+    /// automatically flow from column to column and wrap onto new pages. Finish with `end_columns()`.
+    + fn begin_columns(count: uint, gap: float (16.0)) {
+        if count <= 1 {
+            this.end_columns()
+            return
+        }
+        this.current_page()
+        this.col_count = count
+        this.col_index = 0
+        this.col_gap = sanitize_non_neg(gap)
+        this.col_start_y = this.cursor_y
+        this.col_max_y = this.cursor_y
+    }
+
+    /// Moves flow output to the next column (or to column 0 of a new page if already on the last column).
+    + fn next_column() Page {
+        return this.advance_flow_column_or_page()
+    }
+
+    /// Exits multi-column mode and advances `cursor_y` past the tallest column drawn.
+    + fn end_columns() {
+        if this.col_count <= 1 : return
+        if this.cursor_y > this.col_max_y : this.col_max_y = this.cursor_y
+        this.col_count = 1
+        this.col_index = 0
+        this.col_gap = 0.0
+        this.cursor_y = this.col_max_y
+    }
+
+    /// Executes `draw(doc)` as a keep-together block: if the block spills across a page or column
+    /// break and did not start at the top of the current column/page, rolls back and retries on
+    /// a fresh column/page so the block stays intact when it fits within one page.
+    + fn keep_together(draw: local fn(Document)()) {
+        let page = this.current_page()
+        if this.cursor_y <= this.flow_column_top() + 0.01 {
+            draw(this)
+            return
+        }
+
+        // Snapshot mutable state before attempting layout on the current column/page
+        let snap_pages = this.pages.length
+        let snap_y = this.cursor_y
+        let snap_col_idx = this.col_index
+        let snap_col_start = this.col_start_y
+        let snap_col_max = this.col_max_y
+        let snap_stream_len = page.stream.length
+        let snap_cf_len = page.used_custom_fonts.length
+        let snap_img_len = page.used_images.length
+        let snap_gs_len = page.ext_gstates.length
+        let snap_sh_len = page.shadings.length
+        let snap_annot_len = page.annotations.length
+        let snap_bm_len = this.bookmarks.length
+        let snap_dest_len = this.destinations.length
+        let snap_fonts: [bool x 14] = { false... }
+        let fi: uint = 0
+        while fi < FONT_COUNT {
+            snap_fonts[fi] = page.used_fonts[fi]
+            fi++
+        }
+
+        draw(this)
+
+        let spilled = this.pages.length > snap_pages || this.col_index != snap_col_idx
+        if !spilled : return
+
+        // Roll back snapshot and redraw cleanly on the next column/page
+        while this.pages.length > snap_pages {
+            this.pages.pop_last() ! break
+        }
+        page.stream.truncate(snap_stream_len)
+        fi = 0
+        while fi < FONT_COUNT {
+            page.used_fonts[fi] = snap_fonts[fi]
+            fi++
+        }
+        while page.used_custom_fonts.length > snap_cf_len { page.used_custom_fonts.pop_last() ! break }
+        while page.used_images.length > snap_img_len { page.used_images.pop_last() ! break }
+        while page.ext_gstates.length > snap_gs_len { page.ext_gstates.pop_last() ! break }
+        while page.shadings.length > snap_sh_len { page.shadings.pop_last() ! break }
+        while page.annotations.length > snap_annot_len { page.annotations.pop_last() ! break }
+        while this.bookmarks.length > snap_bm_len { this.bookmarks.pop_last() ! break }
+        while this.destinations.length > snap_dest_len { this.destinations.pop_last() ! break }
+
+        this.cursor_y = snap_y
+        this.col_index = snap_col_idx
+        this.col_start_y = snap_col_start
+        this.col_max_y = snap_col_max
+
+        this.advance_flow_column_or_page()
+        draw(this)
     }
 
     /// Advances the flow cursor downward by `pt` points.
@@ -73,7 +285,7 @@ extend Document {
         }
 
         this.current_page()
-        let top_pad = this.cursor_y > this.content_top() + 0.01 ? space_before : 0.0
+        let top_pad = this.cursor_y > this.flow_column_top() + 0.01 ? space_before : 0.0
         let cw = this.content_width()
         let ranges = Array[TextRange]{}
         wrap_text_ranges_in(text, cw, style.font, style.size, ranges)
@@ -81,7 +293,7 @@ extend Document {
         let block_h = ranges.length.to(float) * step
 
         let page = this.ensure_space(top_pad + block_h + space_after)
-        if this.cursor_y <= this.content_top() + 0.01 {
+        if this.cursor_y <= this.flow_column_top() + 0.01 {
             top_pad = 0.0
         }
         this.cursor_y += top_pad
@@ -114,8 +326,8 @@ extend Document {
         while true {
             let r = w.next(text)
             if !isset(r) : break
-            if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
-                page = this.add_page()
+            if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                page = this.advance_flow_column_or_page()
             }
             if r.length > 0 {
                 let slice = r.slice(text)
@@ -144,8 +356,8 @@ extend Document {
         let cw = this.content_width()
         let lines = layout_rich_lines(spans, cw, line_height)
         each lines as line {
-            if this.cursor_y + line.height > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
-                page = this.add_page()
+            if this.cursor_y + line.height > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                page = this.advance_flow_column_or_page()
             }
             draw_rich_line(page, this.content_left(), this.cursor_y, cw, line, align)
             this.cursor_y += line.height
@@ -169,7 +381,6 @@ extend Document {
         let ind = sanitize_non_neg(indent)
         let ispace = sanitize_non_neg(item_spacing)
         let page = this.current_page()
-        let x0 = this.content_left()
         let cw = this.content_width()
         let text_w = cw - ind
         if text_w < 10.0 : text_w = 10.0
@@ -197,31 +408,32 @@ extend Document {
                 let r = w.next(item)
                 if !isset(r) : break
                 emitted = true
-                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
-                    page = this.add_page()
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                    page = this.advance_flow_column_or_page()
                 }
                 if first_line {
-                    page.text(x0, this.cursor_y, marker, marker_style)
+                    page.text(this.content_left(), this.cursor_y, marker, marker_style)
                     first_line = false
                 }
                 if r.length > 0 {
                     let slice = r.slice(item)
+                    let lx = this.content_left() + ind
                     if style.align == TextAlign.justify && !r.is_paragraph_end {
-                        page.text_justified_bytes(x0 + ind, this.cursor_y, text_w, slice, style)
+                        page.text_justified_bytes(lx, this.cursor_y, text_w, slice, style)
                     } else if style.align == TextAlign.justify {
-                        page.text_bytes(x0 + ind, this.cursor_y, slice, style)
+                        page.text_bytes(lx, this.cursor_y, slice, style)
                     } else {
-                        page.text_aligned_bytes(x0 + ind, this.cursor_y, text_w, slice, style)
+                        page.text_aligned_bytes(lx, this.cursor_y, text_w, slice, style)
                     }
                 }
                 this.cursor_y += step
             }
 
             if !emitted {
-                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.content_top() + 0.01 {
-                    page = this.add_page()
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                    page = this.advance_flow_column_or_page()
                 }
-                page.text(x0, this.cursor_y, marker, marker_style)
+                page.text(this.content_left(), this.cursor_y, marker, marker_style)
                 this.cursor_y += step
             }
 
@@ -231,6 +443,354 @@ extend Document {
             idx++
         }
         this.cursor_y += sanitize_non_neg(space_after)
+    }
+
+    /// Flows an arbitrarily nested bulleted or numbered list with per-level indentation
+    /// and automatic page breaking.
+    + fn nested_list(
+        items: Array[ListItem],
+        ordered: bool (false),
+        style: TextStyle (TextStyle{}),
+        indent: float (18.0),
+        item_spacing: float (4.0),
+        space_after: float (8.0)
+    ) {
+        if items.length == 0 : return
+        this.flow_nested_list_level(items, ordered, style, sanitize_non_neg(indent), sanitize_non_neg(item_spacing), 0)
+        this.cursor_y += sanitize_non_neg(space_after)
+    }
+
+    fn flow_nested_list_level(
+        items: Array[ListItem],
+        ordered: bool,
+        style: TextStyle,
+        indent: float,
+        item_spacing: float,
+        depth: uint
+    ) {
+        let step = style_line_height(style)
+        if step <= 0.0 : return
+        let page = this.current_page()
+        let level_offset = depth.to(float) * indent
+        let cw = this.content_width()
+        let text_w = cw - level_offset - indent
+        if text_w < 10.0 : text_w = 10.0
+
+        let marker_style = TextStyle {
+            font: style.font
+            custom_font: style.custom_font
+            size: style.size
+            color: style.color
+            line_height: style.line_height
+            align: TextAlign.left
+            opacity: style.opacity
+            char_spacing: style.char_spacing
+            kerning: style.kerning
+        }
+        let bullet = depth == 0 ? "•" : (depth == 1 ? "–" : "-")
+
+        let idx: uint = 0
+        while idx < items.length {
+            let item = items[idx]
+            let marker = ordered ? ("" + (idx + 1) + ".") : bullet
+            let w = LineWrapper.from_style(text_w, style)
+            let first_line = true
+            let emitted = false
+
+            while true {
+                let r = w.next(item.text)
+                if !isset(r) : break
+                emitted = true
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                    page = this.advance_flow_column_or_page()
+                }
+                let mx = this.content_left() + level_offset
+                if first_line {
+                    page.text(mx, this.cursor_y, marker, marker_style)
+                    first_line = false
+                }
+                if r.length > 0 {
+                    let slice = r.slice(item.text)
+                    let tx = mx + indent
+                    if style.align == TextAlign.justify && !r.is_paragraph_end {
+                        page.text_justified_bytes(tx, this.cursor_y, text_w, slice, style)
+                    } else if style.align == TextAlign.justify {
+                        page.text_bytes(tx, this.cursor_y, slice, style)
+                    } else {
+                        page.text_aligned_bytes(tx, this.cursor_y, text_w, slice, style)
+                    }
+                }
+                this.cursor_y += step
+            }
+
+            if !emitted {
+                if this.cursor_y + step > this.content_bottom() && this.cursor_y > this.flow_column_top() + 0.01 {
+                    page = this.advance_flow_column_or_page()
+                }
+                page.text(this.content_left() + level_offset, this.cursor_y, marker, marker_style)
+                this.cursor_y += step
+            }
+
+            if item.children.length > 0 {
+                this.cursor_y += item_spacing * 0.5
+                let child_ordered = item.children_ordered ?? ordered
+                this.flow_nested_list_level(item.children, child_ordered, style, indent, item_spacing, depth + 1)
+                page = this.current_page()
+            }
+
+            if idx + 1 < items.length {
+                this.cursor_y += item_spacing
+            }
+            idx++
+        }
+    }
+
+    /// Renders a styled monospace code block with background, border, optional title header,
+    /// optional line numbers, preserved indentation, and automatic multi-page splitting.
+    + fn code_block(code: String, options: CodeBlockOptions (CodeBlockOptions{})) {
+        let step = style_line_height(options.style)
+        if step <= 0.0 : return
+        let pad_x = sanitize_non_neg(options.padding_x)
+        let pad_y = sanitize_non_neg(options.padding_y)
+        let bw = sanitize_non_neg(options.border_width)
+        let radius = sanitize_non_neg(options.border_radius)
+
+        // Split source into raw logical lines preserving leading indentation
+        let raw_lines = Array[String]{}
+        let i: uint = 0
+        let len = code.length
+        while true {
+            let start = i
+            while i < len && code[i] != '\n' : i++
+            let end = (i > start && code[i - 1] == '\r') ? i - 1 : i
+            raw_lines.append(code.range(start, end - start))
+            if i >= len : break
+            i++
+        }
+
+        let gutter_w: float = 0.0
+        if options.line_numbers {
+            let max_num = "" + raw_lines.length
+            gutter_w = measure_text_style_bytes(max_num, options.style) + 10.0
+        }
+
+        let cw = this.content_width()
+        let code_w = cw - pad_x * 2.0 - gutter_w
+        if code_w < 20.0 : code_w = 20.0
+
+        // Wrap any logical line that exceeds code_w while preserving leading spaces
+        let wrapped_text = Array[String]{}
+        let wrapped_nums = Array[uint]{}
+        let li: uint = 0
+        while li < raw_lines.length {
+            let line = raw_lines[li]
+            let lnum = li + 1
+            if line.length == 0 || measure_text_style_bytes(line, options.style) <= code_w {
+                wrapped_text.append(line)
+                wrapped_nums.append(lnum)
+            } else {
+                // Hard-wrap long code lines by character width preserving exact indentation
+                let pos: uint = 0
+                let first_seg = true
+                while pos < line.length {
+                    let end = pos
+                    let acc: float = 0.0
+                    while end < line.length {
+                        let _, cstep = decode_utf8_at(line, end)
+                        let s = cstep > 0 ? cstep : 1
+                        let ch_w = measure_text_style_bytes(line.view(end, s), options.style)
+                        if end > pos && acc + ch_w > code_w : break
+                        acc += ch_w
+                        end += s
+                    }
+                    if end == pos : end = pos + 1
+                    wrapped_text.append(line.range(pos, end - pos))
+                    wrapped_nums.append(first_seg ? lnum : 0)
+                    first_seg = false
+                    pos = end
+                }
+            }
+            li++
+        }
+
+        let num_style = TextStyle {
+            font: options.style.font
+            custom_font: options.style.custom_font
+            size: options.style.size
+            color: options.line_number_color
+            line_height: options.style.line_height
+            align: TextAlign.right
+            opacity: options.style.opacity
+        }
+
+        let title_h: float = 0.0
+        let title_style = TextStyle {
+            font: Font.helvetica_bold
+            size: 8.5
+            color: Color.hex(0x475569)
+            line_height: 1.3
+        }
+        if options.title.length > 0 {
+            title_h = style_line_height(title_style) + 8.0
+        }
+
+        let total_lines = wrapped_text.length
+        let start_idx: uint = 0
+        while start_idx < total_lines {
+            let is_first = start_idx == 0
+            let hdr_h = is_first ? title_h : 0.0
+            let min_h = hdr_h + pad_y * 2.0 + step
+            let page = this.ensure_space(min_h)
+
+            let avail = this.content_bottom() - this.cursor_y - hdr_h - pad_y * 2.0
+            let fit: uint = avail > step ? (avail / step).to(uint) : 1
+            if fit == 0 : fit = 1
+            let end_idx = start_idx + fit
+            if end_idx > total_lines : end_idx = total_lines
+
+            let chunk_h = hdr_h + pad_y * 2.0 + (end_idx - start_idx).to(float) * step
+            let x0 = this.content_left()
+            let y0 = this.cursor_y
+            let box_w = this.content_width()
+
+            page.rounded_rect(x0, y0, box_w, chunk_h, radius, DrawStyle {
+                fill_color: options.bg_color
+                stroke_color: options.border_color
+                line_width: bw
+            })
+
+            let ty = y0
+            if is_first && title_h > 0.0 {
+                page.text(x0 + pad_x, y0 + 4.0, options.title, title_style)
+                let bc = options.border_color
+                if isset(bc) && bw > 0.0 {
+                    page.line(x0, y0 + title_h, x0 + box_w, y0 + title_h, bc, bw)
+                }
+                ty += title_h
+            }
+
+            ty += pad_y
+            let k = start_idx
+            while k < end_idx {
+                if options.line_numbers && wrapped_nums[k] > 0 {
+                    page.text_aligned(x0 + pad_x, ty, gutter_w - 6.0, "" + wrapped_nums[k], num_style)
+                }
+                if wrapped_text[k].length > 0 {
+                    page.text_bytes(x0 + pad_x + gutter_w, ty, wrapped_text[k], options.style)
+                }
+                ty += step
+                k++
+            }
+
+            this.cursor_y += chunk_h
+            start_idx = end_idx
+            if start_idx < total_lines {
+                this.advance_flow_column_or_page()
+            }
+        }
+        this.cursor_y += sanitize_non_neg(options.space_after)
+    }
+
+    /// Renders a styled callout / notice box with an optional title, left accent bar, and wrapped body.
+    + fn callout(body: String, title: String (""), options: CalloutOptions (CalloutOptions{})) {
+        let pad_x = sanitize_non_neg(options.padding_x)
+        let pad_y = sanitize_non_neg(options.padding_y)
+        let accent_w = isset(options.accent_color) ? sanitize_non_neg(options.accent_width) : 0.0
+        let cw = this.content_width()
+        let inner_w = cw - pad_x * 2.0 - accent_w
+        if inner_w < 20.0 : inner_w = 20.0
+
+        let title_lines = title.length > 0 ? wrap_text_style(title, inner_w, options.title_style) : Array[String]{}
+        let body_lines = body.length > 0 ? wrap_text_style(body, inner_w, options.body_style) : Array[String]{}
+        let title_step = style_line_height(options.title_style)
+        let body_step = style_line_height(options.body_style)
+        let title_gap: float = (title_lines.length > 0 && body_lines.length > 0) ? 4.0 : 0.0
+        let box_h = pad_y * 2.0
+            + title_lines.length.to(float) * title_step
+            + title_gap
+            + body_lines.length.to(float) * body_step
+
+        let page = this.ensure_space(box_h)
+        let x0 = this.content_left()
+        let y0 = this.cursor_y
+        let box_w = this.content_width()
+        let radius = sanitize_non_neg(options.border_radius)
+
+        page.rounded_rect(x0, y0, box_w, box_h, radius, DrawStyle {
+            fill_color: options.bg_color
+            stroke_color: options.border_color
+            line_width: 0.75
+        })
+        let ac = options.accent_color
+        if isset(ac) && accent_w > 0.0 {
+            page.filled_rect(x0, y0, accent_w, box_h, ac)
+        }
+
+        let tx = x0 + accent_w + pad_x
+        let ty = y0 + pad_y
+        each title_lines as tl {
+            if tl.length > 0 : page.text_aligned(tx, ty, inner_w, tl, options.title_style)
+            ty += title_step
+        }
+        ty += title_gap
+        each body_lines as bl {
+            if bl.length > 0 : page.text_aligned(tx, ty, inner_w, bl, options.body_style)
+            ty += body_step
+        }
+        this.cursor_y += box_h + sanitize_non_neg(options.space_after)
+    }
+
+    /// Renders a styled callout / notice box containing rich inline `spans`.
+    + fn callout_rich(
+        spans: Array[Span],
+        title: String (""),
+        options: CalloutOptions (CalloutOptions{}),
+        align: TextAlign (TextAlign.left),
+        line_height: float (1.35)
+    ) {
+        let pad_x = sanitize_non_neg(options.padding_x)
+        let pad_y = sanitize_non_neg(options.padding_y)
+        let accent_w = isset(options.accent_color) ? sanitize_non_neg(options.accent_width) : 0.0
+        let cw = this.content_width()
+        let inner_w = cw - pad_x * 2.0 - accent_w
+        if inner_w < 20.0 : inner_w = 20.0
+
+        let title_lines = title.length > 0 ? wrap_text_style(title, inner_w, options.title_style) : Array[String]{}
+        let rich_lines = layout_rich_lines(spans, inner_w, line_height)
+        let title_step = style_line_height(options.title_style)
+        let rich_h: float = 0.0
+        each rich_lines as rl { rich_h += rl.height }
+        let title_gap: float = (title_lines.length > 0 && rich_lines.length > 0) ? 4.0 : 0.0
+        let box_h = pad_y * 2.0 + title_lines.length.to(float) * title_step + title_gap + rich_h
+
+        let page = this.ensure_space(box_h)
+        let x0 = this.content_left()
+        let y0 = this.cursor_y
+        let box_w = this.content_width()
+        let radius = sanitize_non_neg(options.border_radius)
+
+        page.rounded_rect(x0, y0, box_w, box_h, radius, DrawStyle {
+            fill_color: options.bg_color
+            stroke_color: options.border_color
+            line_width: 0.75
+        })
+        let ac = options.accent_color
+        if isset(ac) && accent_w > 0.0 {
+            page.filled_rect(x0, y0, accent_w, box_h, ac)
+        }
+
+        let tx = x0 + accent_w + pad_x
+        let ty = y0 + pad_y
+        each title_lines as tl {
+            if tl.length > 0 : page.text_aligned(tx, ty, inner_w, tl, options.title_style)
+            ty += title_step
+        }
+        ty += title_gap
+        each rich_lines as rl {
+            draw_rich_line(page, tx, ty, inner_w, rl, align)
+            ty += rl.height
+        }
+        this.cursor_y += box_h + sanitize_non_neg(options.space_after)
     }
 
     /// Places an embedded image in the document flow with automatic page breaking and alignment.
@@ -261,5 +821,28 @@ extend Document {
         let rw, rh = compute_image_fit(img, max_width, max_height)
         if rw <= 0.0 || rh <= 0.0 : return
         this.image(img, rw, rh, align, space_after, opacity)
+    }
+
+    /// Places an embedded image scaled proportionally to cover `(width, height)` cleanly (cropped)
+    /// in the document flow with automatic page breaking and alignment.
+    + fn image_cover(
+        img: ImageRef,
+        width: float,
+        height: float,
+        align: TextAlign (TextAlign.left),
+        space_after: float (8.0),
+        opacity: float (1.0)
+    ) {
+        if !is_finite_num(width) || !is_finite_num(height) || width <= 0.0 || height <= 0.0 : return
+        let page = this.ensure_space(height)
+        let cw = this.content_width()
+        let x = this.content_left()
+        if align == TextAlign.center {
+            x = x + (cw - width) / 2.0
+        } else if align == TextAlign.right {
+            x = x + cw - width
+        }
+        page.image_cover(img, x, this.cursor_y, width, height, opacity)
+        this.cursor_y += height + sanitize_non_neg(space_after)
     }
 }
