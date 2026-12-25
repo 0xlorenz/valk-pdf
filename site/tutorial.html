@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Step-by-Step Guide — valk-pdf</title>
+  <meta name="description" content="Build crisp PDF documents in pure Valk step by step, with a real rendered PDF screenshot and code for every step." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">PDF</span>
+          <span>valk-pdf</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html" class="active">Tutorial</a>
+        <a href="gallery.html">Examples</a>
+        <a href="https://github.com/0xlorenz/valk-pdf" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="#setup" class="active"><span class="step-n">0</span> Project Setup</a>
+        <a href="#step-1"><span class="step-n">1</span> Hello, PDF</a>
+        <a href="#step-2"><span class="step-n">2</span> Typography &amp; Alignment</a>
+        <a href="#step-3"><span class="step-n">3</span> Vector Shapes &amp; Boxes</a>
+        <a href="#step-4"><span class="step-n">4</span> Structured Tables</a>
+        <a href="#step-5"><span class="step-n">5</span> Complete Invoice PDF</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Feature Examples</div>
+        <a href="gallery.html#typography">Typography &amp; Rich Text</a>
+        <a href="gallery.html#vectors">Vector Shapes &amp; Gradients</a>
+        <a href="gallery.html#tables">Tables &amp; Colspan Totals</a>
+        <a href="gallery.html#flow">Callouts, Code &amp; Lists</a>
+        <a href="gallery.html#multicolumn">Multi-Column &amp; Watermarks</a>
+        <a href="gallery.html#invoice">Invoice Template</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-pdf/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-pdf" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">STEP-BY-STEP GUIDE</div>
+          <h1>Generating PDFs in Pure Valk</h1>
+          <p>
+            Follow Steps 0 through 5 in order to progress from a single-page document to a complete,
+            production-ready A4 invoice. Every preview below is rasterized directly from a real PDF
+            produced by <strong>valk-pdf</strong>.
+          </p>
+        </div>
+
+        <!-- STEP 0 -->
+        <section id="setup" class="doc-section">
+          <span class="step-label">STEP 0</span>
+          <div class="section-heading">
+            <h2>Project Setup</h2>
+          </div>
+          <p>Create a new folder, install <code>valk-pdf</code>, and build &amp; run your generator whenever you update <code>main.valk</code>:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>mkdir my-reports &amp;&amp; cd my-reports &amp;&amp; vman install github.com/0xlorenz/valk-pdf</span>
+            <button type="button" class="copy-btn" data-copy="mkdir my-reports && cd my-reports && vman install github.com/0xlorenz/valk-pdf">Copy</button>
+          </div>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>valk build . --run</span>
+            <button type="button" class="copy-btn" data-copy="valk build . --run">Copy</button>
+          </div>
+        </section>
+
+        <!-- STEP 1 -->
+        <section id="step-1" class="doc-section">
+          <span class="step-label">STEP 1</span>
+          <div class="section-heading">
+            <h2>Hello, PDF</h2>
+          </div>
+          <p>
+            Configure a <code>pdf.Document</code> with a page size, physical margins via <code>pdf.mm()</code>, and an automatic footer template.
+            Flow helpers like <code>heading()</code>, <code>paragraph()</code>, <code>hr()</code>, and <code>callout()</code> automatically track <code>cursor_y</code> and paginate when content overflows.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-01-hello.png" alt="Step 1 output: Single-page Hello PDF with heading, wrapped paragraph, divider, info callout, and page footer" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Rendered output of Step 1</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>step_01_hello.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use pdf
+
+fn main() {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a5().landscape()
+        margins: pdf.Margins.uniform(pdf.mm(18.0))
+        footer_height: 20.0
+        footer_text: "Generated with valk-pdf  •  Page {page} of {pages}"
+        metadata: pdf.Metadata {
+            title: "Hello, PDF"
+            author: "valk-pdf"
+        }
+    })
+
+    doc.heading("Hello, PDF!", 1, pdf.Color.hex(0x0F172A))
+    doc.paragraph(
+        "Welcome to valk-pdf — a pure-Valk PDF 1.4 generator with zero external dependencies. " +
+        "Coordinates use a natural top-left origin in points (1 pt = 1/72 in), and flow helpers " +
+        "automatically wrap text and paginate across pages.",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 11.5
+            color: pdf.Color.hex(0x334155)
+            line_height: 1.5
+        },
+        14.0
+    )
+
+    doc.hr(pdf.Color.hex(0xE2E8F0), 0.75, 4.0, 14.0)
+
+    doc.callout(
+        "Use pdf.mm(v), pdf.cm(v), and pdf.inch(v) to express page margins, widths, and coordinates in physical units.",
+        "Quick Tip",
+        pdf.CalloutOptions.info()
+    )
+
+    doc.paragraph(
+        "Write the result directly to disk with doc.write_file(\"hello.pdf\"), serialize into a reusable ByteBuffer with doc.write_to_buffer(buf), or stream to any Writer via doc.write_into(writer).",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 10.5
+            color: pdf.Color.hex(0x475569)
+            line_height: 1.45
+        }
+    )
+
+    doc.write_file("hello.pdf") ! panic(E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 2 -->
+        <section id="step-2" class="doc-section">
+          <span class="step-label">STEP 2</span>
+          <div class="section-heading">
+            <h2>Typography, Headings, Colors &amp; Alignment</h2>
+          </div>
+          <p>
+            Combine <code>FontFamily</code> presets (Helvetica, Times, Courier — or embedded TrueType <code>.ttf</code> fonts),
+            inline rich-text <code>Span</code>s with code pills and clickable links, horizontal alignment (<code>left</code>, <code>center</code>, <code>right</code>, <code>justify</code>), and custom character tracking (<code>char_spacing</code>).
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-02-typography.png" alt="Step 2 output: Heading levels, mixed Type1 font families, rich inline spans with code pill and hyperlink, alignment showcase, and justified paragraph" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Rendered output of Step 2</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>step_02_typography.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use pdf
+
+fn main() {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(595.28, 490.0)
+        margins: pdf.Margins.uniform(42.0)
+        footer_height: 18.0
+        footer_text: "Step 2 — Typography, Colors &amp; Alignment"
+    })
+
+    doc.heading("Typography &amp; Rich Inline Text", 1, pdf.Color.hex(0x0F172A))
+    doc.heading("Section Heading (Level 2)", 2, pdf.Color.hex(0x1D4ED8))
+    doc.heading("Subheading (Level 3)", 3, pdf.Color.hex(0x475569))
+
+    let helv = pdf.FontFamily.helvetica()
+    let times = pdf.FontFamily.times()
+    let mono = pdf.FontFamily.courier()
+
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.new("Helvetica Regular  •  ", helv.regular_style(10.5, pdf.Color.hex(0x0F172A))),
+        pdf.Span.new("Helvetica Bold  •  ", helv.bold_style(10.5, pdf.Color.hex(0x1D4ED8))),
+        pdf.Span.new("Times Italic  •  ", times.italic_style(11.0, pdf.Color.hex(0x7C3AED))),
+        pdf.Span.new("Courier Bold", mono.bold_style(10.0, pdf.Color.hex(0x0F766E)))
+    }, pdf.TextAlign.left, 1.4, 10.0)
+
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.plain("Mix inline styles seamlessly: ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.bold("strong emphasis", 10.5, pdf.Color.hex(0x0F172A)),
+        pdf.Span.plain(", ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.italic("oblique notes", 10.5, pdf.Color.hex(0x475569)),
+        pdf.Span.plain(", inline code like ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.code("doc.rich_paragraph()", 9.5),
+        pdf.Span.plain(", ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.new("deprecated text", pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 10.5
+            color: pdf.Color.hex(0xDC2626)
+            strikethrough: true
+        }),
+        pdf.Span.plain(", and clickable links such as ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.link("0xlorenz.github.io/valk-pdf", "https://0xlorenz.github.io/valk-pdf/")
+    }, pdf.TextAlign.left, 1.45, 14.0)
+
+    // Left / Center / Right alignment + char_spacing
+    let page = doc.current_page()
+    let x = doc.content_left()
+    let w = doc.content_width()
+    let y = doc.cursor_y
+
+    page.rounded_rect(x, y, w, 92.0, 5.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    page.text_aligned(x + 12.0, y + 12.0, w - 24.0, "Left-aligned heading or body copy (TextAlign.left)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold, size: 10.0, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.left
+    })
+    page.text_aligned(x + 12.0, y + 34.0, w - 24.0, "Centered banner or title (TextAlign.center)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold, size: 10.0, color: pdf.Color.hex(0x2563EB), align: pdf.TextAlign.center
+    })
+    page.text_aligned(x + 12.0, y + 56.0, w - 24.0, "Right-aligned date or amount — $1,480.00 (TextAlign.right)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold, size: 10.0, color: pdf.Color.hex(0x059669), align: pdf.TextAlign.right
+    })
+    page.text(x + 12.0, y + 74.0, "Tracking: WIDELY SPACED LABEL (char_spacing: 2.0)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold, size: 8.5, color: pdf.Color.hex(0x64748B), char_spacing: 2.0
+    })
+
+    doc.cursor_y = y + 106.0
+    doc.paragraph(
+        "Full justification (TextAlign.justify) automatically distributes inter-word spacing across each " +
+        "line using PDF Tw operators while leaving the final line of a paragraph naturally flush-left.",
+        pdf.TextStyle {
+            font: pdf.Font.times_roman, size: 10.5, color: pdf.Color.hex(0x1E293B),
+            align: pdf.TextAlign.justify, line_height: 1.45
+        }
+    )
+
+    doc.write_file("typography.pdf") ! panic(E.message)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Full Unicode TrueType fonts:</strong> Call <code>let font = doc.embed_font_file("Inter-Regular.ttf") ! panic(E.message)</code> and pass <code>custom_font: font</code> in any <code>TextStyle</code>. Subsetting and <code>kern</code> kerning are enabled automatically.
+          </div>
+        </section>
+
+        <!-- STEP 3 -->
+        <section id="step-3" class="doc-section">
+          <span class="step-label">STEP 3</span>
+          <div class="section-heading">
+            <h2>Vector Shapes, Opacity &amp; Styled Boxes</h2>
+          </div>
+          <p>
+            Drop down to direct <code>Page</code> vector primitives anytime: solid and dashed lines, rounded rectangles, translucent circles via <code>/ExtGState</code> opacity, polygons, cubic Bezier <code>Path</code> curves, and native PDF linear &amp; radial gradients.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-03-shapes.png" alt="Step 3 output: Dashed lines, overlapping translucent circles, polygon and cubic Bezier curve, linear gradient card, and multi-stop radial gradient orb" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Rendered output of Step 3</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Key primitives in Step 3</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Solid &amp; dashed lines
+page.line(x1, y1, x2, y1, pdf.Color.hex(0x0F172A), 1.5)
+page.line(x1, y2, x2, y2, pdf.Color.hex(0x2563EB), 2.0, Array[float]{ 6.0, 4.0 })
+
+// Translucent overlapping circles (ExtGState opacity)
+page.circle(vcx - 18.0, vcy, 28.0, pdf.DrawStyle {
+    fill_color: pdf.Color.hex(0x3B82F6)
+    fill_opacity: 0.55
+    stroke_color: pdf.Color.hex(0x1D4ED8)
+    line_width: 1.0
+})
+
+// Custom Bezier path &amp; polygon
+let wave = pdf.Path.new()
+wave.move_to(82.0, 78.0)
+wave.curve_to(98.0, 30.0, 122.0, 104.0, 158.0, 48.0)
+page.path(wave, pdf.DrawStyle {
+    stroke_color: pdf.Color.hex(0x0D9488)
+    line_width: 2.5
+    line_cap: 1
+})
+
+// Linear gradient clipped to a rounded rectangle Path
+let lg = pdf.LinearGradient.new(left, y2, left + half_w, y2 + 96.0, pdf.Color.hex(0x1D4ED8), pdf.Color.hex(0x7C3AED))
+let banner = pdf.Path.new()
+banner.rounded_rect(left, y2, half_w, 96.0, 8.0)
+page.fill_path_linear_gradient(banner, lg)
+
+// Multi-stop radial gradient inside a circle Path
+let rg = pdf.RadialGradient {
+    x1: cx - 6.0, y1: cy - 4.0, r1: 4.0
+    x2: cx, y2: cy, r2: 34.0
+    stops: Array[pdf.ColorStop]{
+        pdf.ColorStop.new(0.0, pdf.Color.hex(0xFEF08A)),
+        pdf.ColorStop.new(0.45, pdf.Color.hex(0xF97316)),
+        pdf.ColorStop.new(1.0, pdf.Color.hex(0x9A3412))
+    }
+}
+let orb = pdf.Path.new()
+orb.circle(cx, cy, 32.0)
+page.fill_path_radial_gradient(orb, rg)</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 4 -->
+        <section id="step-4" class="doc-section">
+          <span class="step-label">STEP 4</span>
+          <div class="section-heading">
+            <h2>Structured Tables with Zebra Rows &amp; Totals</h2>
+          </div>
+          <p>
+            Build clean columnar reports with <code>pdf.Table</code>. Mix proportional weights, auto-fitted columns (<code>column_auto</code>), and fixed widths, apply alternating zebra stripes, and append a highlighted totals row using <code>styled_row()</code> with <code>colspan</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-04-table.png" alt="Step 4 output: Quarterly Cloud Infrastructure Summary table with dark header, zebra striping, right-aligned metrics, colspan total row, and tip callout" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Rendered output of Step 4</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>step_04_table.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use pdf
+
+fn main() {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(595.28, 460.0)
+        margins: pdf.Margins.uniform(36.0)
+        footer_height: 18.0
+        footer_text: "Step 4 — Structured Tables with Zebra Striping, Colspan &amp; Totals"
+    })
+
+    doc.heading("Quarterly Cloud Infrastructure Summary", 1, pdf.Color.hex(0x0F172A))
+
+    let tbl = pdf.Table.new()
+    tbl.column("Service / Component", 0.0, 3.0, pdf.TextAlign.left)
+    tbl.column_auto("Region", pdf.TextAlign.center)
+    tbl.column("Usage", 78.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Unit Rate", 72.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Amount", 84.0, 0.0, pdf.TextAlign.right)
+    tbl.header_bg(pdf.Color.hex(0x0F172A))
+    tbl.stripe_bg(pdf.Color.hex(0xF8FAFC))
+    tbl.border_style(pdf.TableBorderStyle.horizontal)
+    tbl.border_color(pdf.Color.hex(0xCBD5E1))
+    tbl.padding(8.0, 7.0)
+
+    tbl.row(Array[String]{ "Kubernetes Compute Cluster (c7g.2xlarge)", "eu-west-1", "1,440 h", "$0.29", "$417.60" })
+    tbl.row(Array[String]{ "Managed PostgreSQL Primary + Replica", "eu-west-1", "720 h", "$0.62", "$446.40" })
+    tbl.row(Array[String]{ "Object Storage &amp; Automated Backups", "eu-central-1", "4.8 TB", "$23.00", "$110.40" })
+    tbl.row(Array[String]{ "Global CDN &amp; Edge Egress Bandwidth", "global", "12.5 TB", "$18.50", "$231.25" })
+    tbl.row(Array[String]{ "Observability Logs &amp; Metrics Retention", "eu-west-1", "850 GB", "$0.28", "$238.00" })
+
+    let total_label = pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 10.0, color: pdf.Color.hex(0x0F172A) }
+    let total_val = pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 10.5, color: pdf.Color.hex(0x1D4ED8) }
+    tbl.styled_row(Array[pdf.Cell]{
+        pdf.Cell.new("Total Monthly Infrastructure Cost", pdf.TextAlign.right, 4, total_label, pdf.Color.hex(0xEFF6FF)),
+        pdf.Cell.new("$1,443.65", pdf.TextAlign.right, 1, total_val, pdf.Color.hex(0xEFF6FF))
+    })
+
+    tbl.render(doc)
+
+    doc.callout(
+        "Tables automatically repeat their header row across page breaks (repeat_header: true) and support full, horizontal, outer, or none border styles.",
+        "Pagination Ready",
+        pdf.CalloutOptions.tip()
+    )
+
+    doc.write_file("cloud-summary.pdf") ! panic(E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 5 -->
+        <section id="step-5" class="doc-section">
+          <span class="step-label">STEP 5</span>
+          <div class="section-heading">
+            <h2>Complete Polished Invoice PDF</h2>
+          </div>
+          <p>
+            Combine everything on a full A4 sheet: a linear gradient top accent bar, an embedded RGBA logo badge, a billing metadata card, KPI summary tiles, an itemized <code>Table</code>, a right-aligned totals summary box beside bank remittance details, a rich-text support callout, and a custom <code>footer</code> closure.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame pdf-tall">
+              <img src="images/step-05-invoice.png" alt="Step 5 output: Complete A4 Invoice PDF for Acme Studio billed to Nordic Cloud GmbH" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Finished A4 Invoice PDF generated by <code>valk-pdf</code></span>
+              <span>Click page to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>step_05_invoice.valk — Document setup, header, table &amp; totals</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use pdf
+
+fn main() {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a4()
+        margins: pdf.Margins { top: 46.0, right: 46.0, bottom: 54.0, left: 46.0 }
+        footer_height: 28.0
+        auto_bookmarks: true
+        metadata: pdf.Metadata {
+            title: "Invoice #INV-2026-042"
+            author: "Acme Studio BV"
+            creator: "valk-pdf"
+        }
+        footer: fn(page: pdf.Page, num: uint, total: uint) {
+            let y = page.height - 42.0
+            page.line(46.0, y - 8.0, page.width - 46.0, y - 8.0, pdf.Color.hex(0xE2E8F0), 0.75)
+            page.text(46.0, y, "Acme Studio BV  •  Herengracht 420, 1017 BZ Amsterdam  •  VAT NL001234567B01", pdf.TextStyle {
+                font: pdf.Font.helvetica, size: 8.0, color: pdf.Color.hex(0x64748B)
+            })
+            page.text_aligned(46.0, y, page.width - 92.0, "Page " + num + " of " + total, pdf.TextStyle {
+                font: pdf.Font.helvetica_bold, size: 8.0, color: pdf.Color.hex(0x475569), align: pdf.TextAlign.right
+            })
+        }
+    })
+
+    let logo = doc.embed_pixels(24, 24, 4, make_brand_badge_rgba()) ! panic(E.message)
+    let page = doc.add_page()
+    let left = doc.content_left()
+    let cw = doc.content_width()
+
+    // Full-bleed gradient top bar + logo + status pill
+    let top_grad = pdf.LinearGradient.new(0.0, 0.0, page.width, 0.0, pdf.Color.hex(0x1D4ED8), pdf.Color.hex(0x0EA5E9))
+    page.fill_linear_gradient(0.0, 0.0, page.width, 8.0, top_grad)
+    page.image(logo, left, 38.0, 34.0, 34.0)
+    page.text(left + 44.0, 38.0, "Acme Studio", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 18.0, color: pdf.Color.hex(0x0F172A) })
+    page.text_aligned(left, 36.0, cw, "INVOICE", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 24.0, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    // Advance cursor below the billing card &amp; KPI strip, then flow the table
+    doc.cursor_y = 282.0
+    let tbl = pdf.Table.new()
+    tbl.column("Description", 0.0, 3.4, pdf.TextAlign.left)
+    tbl.column("Qty", 52.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Unit Rate", 80.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Amount", 86.0, 0.0, pdf.TextAlign.right)
+    tbl.header_bg(pdf.Color.hex(0x0F172A))
+    tbl.stripe_bg(pdf.Color.hex(0xF8FAFC))
+    tbl.border_style(pdf.TableBorderStyle.horizontal)
+    tbl.border_color(pdf.Color.hex(0xE2E8F0))
+    tbl.padding(8.0, 8.0)
+    tbl.row(Array[String]{ "Backend API Architecture &amp; Performance Audit — Core Billing Services", "16 h", "€140.00", "€2,240.00" })
+    tbl.row(Array[String]{ "Automated PDF Invoice &amp; Reporting Pipeline (valk-pdf integration)", "12 h", "€140.00", "€1,680.00" })
+    tbl.row(Array[String]{ "Zero-Allocation Streaming Export &amp; Memory Profiling", "6 h", "€145.00", "€870.00" })
+    tbl.row(Array[String]{ "Load Testing, CI Verification &amp; Production Deployment Runbook", "4 h", "€125.00", "€500.00" })
+    tbl.row(Array[String]{ "Q4 Infrastructure &amp; Security Advisory Workshop", "4 h", "€140.00", "€560.00" })
+    tbl.render(doc)
+
+    // Bottom support callout + save
+    doc.callout_rich(Array[pdf.Span]{
+        pdf.Span.plain("Questions about this invoice? Contact ", 9.5, pdf.Color.hex(0x1E293B)),
+        pdf.Span.bold("accounts@acme.example", 9.5, pdf.Color.hex(0x1D4ED8)),
+        pdf.Span.plain(" or review your billing portal at ", 9.5, pdf.Color.hex(0x1E293B)),
+        pdf.Span.link("acme.example/billing", "https://acme.example/billing"),
+        pdf.Span.plain(". Thank you for partnering with Acme Studio!", 9.5, pdf.Color.hex(0x1E293B))
+    }, "Payment Terms &amp; Support", pdf.CalloutOptions.info())
+
+    doc.write_file("invoice.pdf") ! panic(E.message)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Full generator source:</strong> See <a href="https://github.com/0xlorenz/valk-pdf/blob/main/tools/site_gen/main.valk" target="_blank" rel="noopener">tools/site_gen/main.valk</a> or <a href="https://github.com/0xlorenz/valk-pdf/blob/main/example/main.valk" target="_blank" rel="noopener">example/main.valk</a> for the complete runnable code behind every PDF on this site.
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Install</span>
+            </a>
+            <a href="gallery.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Feature &amp; Layout Examples</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,884 @@
+use pdf
+use valk.fs
+use valk.core
+
+fn render_pdf_to_png(doc: pdf.Document, tmp_dir: String, out_dir: String, name: String) {
+    let pdf_path = fs.add(tmp_dir, name + ".pdf")
+    let out_prefix = fs.add(out_dir, name)
+    doc.write_file(pdf_path) ! panic("Failed to write PDF " + pdf_path + ": " + E.message)
+
+    let cmd = "pdftoppm -png -r 140 -singlefile \"" + pdf_path + "\" \"" + out_prefix + "\""
+    let code, output = core.exec(cmd)
+    if code != 0 {
+        panic("pdftoppm failed for " + name + " (exit " + code + "): " + output)
+    }
+
+    fs.delete_file(pdf_path) ! {}
+    println("  generated " + out_prefix + ".png (" + doc.pages.length + " page)")
+}
+
+fn draw_page_frame(page: pdf.Page) {
+    // Subtle light border along the sheet perimeter so white pages remain crisp on light backgrounds
+    page.stroked_rect(0.5, 0.5, page.width - 1.0, page.height - 1.0, pdf.Color.hex(0xCBD5E1), 1.0)
+}
+
+fn make_brand_badge_rgba() String {
+    // 24x24 rounded blue-indigo gradient emblem with a crisp white inner diamond
+    let size: uint = 24
+    let buf = ByteBuffer.new(size * size * 4)
+    let y: uint = 0
+    while y < size {
+        let x: uint = 0
+        while x < size {
+            let corner = (x < 3 || x > 20) && (y < 3 || y > 20)
+            let dx: int = x.to(int) - 12
+            let dy: int = y.to(int) - 12
+            let adx = dx < 0 ? -dx : dx
+            let ady = dy < 0 ? -dy : dy
+            let is_mark = (adx + ady) <= 6 && (adx + ady) >= 4
+            let r: u8 = is_mark ? 255 : (30 + x * 2).to(u8)
+            let g: u8 = is_mark ? 255 : (72 + y * 4).to(u8)
+            let b: u8 = is_mark ? 255 : 235
+            let a: u8 = corner ? 0 : 255
+            buf.write_byte(r)
+            buf.write_byte(g)
+            buf.write_byte(b)
+            buf.write_byte(a)
+            x++
+        }
+        y++
+    }
+    return buf.into_string()
+}
+
+// ============================================================================
+// STEP 1: Hello PDF (single page, title + paragraph)
+// ============================================================================
+fn gen_step_01_hello(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a5().landscape()
+        margins: pdf.Margins.uniform(pdf.mm(18.0))
+        footer_height: 20.0
+        footer_text: "Generated with valk-pdf  •  Page {page} of {pages}"
+        metadata: pdf.Metadata {
+            title: "Hello, PDF"
+            author: "valk-pdf"
+        }
+    })
+
+    doc.heading("Hello, PDF!", 1, pdf.Color.hex(0x0F172A))
+    doc.paragraph(
+        "Welcome to valk-pdf — a pure-Valk PDF 1.4 generator with zero external dependencies. " +
+        "Coordinates use a natural top-left origin in points (1 pt = 1/72 in), and flow helpers " +
+        "automatically wrap text and paginate across pages.",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 11.5
+            color: pdf.Color.hex(0x334155)
+            line_height: 1.5
+        },
+        14.0
+    )
+
+    doc.hr(pdf.Color.hex(0xE2E8F0), 0.75, 4.0, 14.0)
+
+    doc.callout(
+        "Use pdf.mm(v), pdf.cm(v), and pdf.inch(v) to express page margins, widths, and coordinates in physical units.",
+        "Quick Tip",
+        pdf.CalloutOptions.info()
+    )
+
+    doc.paragraph(
+        "Write the result directly to disk with doc.write_file(\"hello.pdf\"), serialize into a reusable ByteBuffer with doc.write_to_buffer(buf), or stream to any Writer via doc.write_into(writer).",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 10.5
+            color: pdf.Color.hex(0x475569)
+            line_height: 1.45
+        }
+    )
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "step-01-hello")
+}
+
+// ============================================================================
+// STEP 2: Typography, Headings, Colors & Alignment
+// ============================================================================
+fn gen_step_02_typography(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(595.28, 490.0)
+        margins: pdf.Margins.uniform(42.0)
+        footer_height: 18.0
+        footer_text: "Step 2 — Typography, Colors & Alignment"
+    })
+
+    doc.heading("Typography & Rich Inline Text", 1, pdf.Color.hex(0x0F172A))
+    doc.heading("Section Heading (Level 2)", 2, pdf.Color.hex(0x1D4ED8))
+    doc.heading("Subheading (Level 3)", 3, pdf.Color.hex(0x475569))
+
+    // Font families
+    let helv = pdf.FontFamily.helvetica()
+    let times = pdf.FontFamily.times()
+    let mono = pdf.FontFamily.courier()
+
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.new("Helvetica Regular  •  ", helv.regular_style(10.5, pdf.Color.hex(0x0F172A))),
+        pdf.Span.new("Helvetica Bold  •  ", helv.bold_style(10.5, pdf.Color.hex(0x1D4ED8))),
+        pdf.Span.new("Times Italic  •  ", times.italic_style(11.0, pdf.Color.hex(0x7C3AED))),
+        pdf.Span.new("Courier Bold", mono.bold_style(10.0, pdf.Color.hex(0x0F766E)))
+    }, pdf.TextAlign.left, 1.4, 10.0)
+
+    // Rich inline spans with code pills, underline, strikethrough & links
+    doc.rich_paragraph(Array[pdf.Span]{
+        pdf.Span.plain("Mix inline styles seamlessly: ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.bold("strong emphasis", 10.5, pdf.Color.hex(0x0F172A)),
+        pdf.Span.plain(", ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.italic("oblique notes", 10.5, pdf.Color.hex(0x475569)),
+        pdf.Span.plain(", inline code like ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.code("doc.rich_paragraph()", 9.5),
+        pdf.Span.plain(", ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.new("deprecated text", pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 10.5
+            color: pdf.Color.hex(0xDC2626)
+            strikethrough: true
+        }),
+        pdf.Span.plain(", and clickable links such as ", 10.5, pdf.Color.hex(0x334155)),
+        pdf.Span.link("0xlorenz.github.io/valk-pdf", "https://0xlorenz.github.io/valk-pdf/")
+    }, pdf.TextAlign.left, 1.45, 14.0)
+
+    doc.hr(pdf.Color.hex(0xE2E8F0), 0.75, 2.0, 12.0)
+
+    // Alignment showcase in clean rows
+    let page = doc.current_page()
+    let x = doc.content_left()
+    let w = doc.content_width()
+    let y = doc.cursor_y
+
+    page.rounded_rect(x, y, w, 92.0, 5.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    let pad: float = 12.0
+    let iw = w - pad * 2.0
+    page.text_aligned(x + pad, y + 12.0, iw, "Left-aligned heading or body copy (TextAlign.left)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.0
+        color: pdf.Color.hex(0x0F172A)
+        align: pdf.TextAlign.left
+    })
+    page.text_aligned(x + pad, y + 34.0, iw, "Centered banner or title (TextAlign.center)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.0
+        color: pdf.Color.hex(0x2563EB)
+        align: pdf.TextAlign.center
+    })
+    page.text_aligned(x + pad, y + 56.0, iw, "Right-aligned date or amount — $1,480.00 (TextAlign.right)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.0
+        color: pdf.Color.hex(0x059669)
+        align: pdf.TextAlign.right
+    })
+    page.text(x + pad, y + 74.0, "Tracking: WIDELY SPACED LABEL (char_spacing: 2.0)", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.5
+        color: pdf.Color.hex(0x64748B)
+        char_spacing: 2.0
+    })
+
+    doc.cursor_y = y + 106.0
+
+    // Justified paragraph
+    doc.paragraph(
+        "Full justification (TextAlign.justify) automatically distributes inter-word spacing across each " +
+        "line using PDF Tw operators while leaving the final line of a paragraph naturally flush-left. " +
+        "This makes multi-paragraph reports, contracts, and whitepapers look crisp right out of the box.",
+        pdf.TextStyle {
+            font: pdf.Font.times_roman
+            size: 10.5
+            color: pdf.Color.hex(0x1E293B)
+            align: pdf.TextAlign.justify
+            line_height: 1.45
+        },
+        0.0
+    )
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "step-02-typography")
+}
+
+// ============================================================================
+// STEP 3: Vector Shapes, Lines, Rectangles, Circles & Styled Boxes
+// ============================================================================
+fn gen_step_03_shapes(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a5().landscape()
+        margins: pdf.Margins.uniform(36.0)
+        footer_height: 18.0
+        footer_text: "Step 3 — Vector Primitives, Opacity, Gradients & Custom Paths"
+    })
+
+    let page = doc.add_page()
+    let left = doc.content_left()
+    let cw = doc.content_width()
+
+    page.text(left, 32.0, "Vector Drawing & Styled Shapes", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 18.0
+        color: pdf.Color.hex(0x0F172A)
+    })
+    page.text(left, 54.0, "Lines, dashed rules, rounded boxes, circles, ellipses, polygons, opacity & gradients.", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.5
+        color: pdf.Color.hex(0x64748B)
+    })
+
+    // Row 1: 3 styled cards
+    let y1: float = 78.0
+    let card_w: float = (cw - 24.0) / 3.0
+    let card_h: float = 112.0
+
+    // Card 1: Lines & Dashes
+    page.rounded_rect(left, y1, card_w, card_h, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xCBD5E1)
+        line_width: 0.75
+    })
+    page.text(left + 12.0, y1 + 10.0, "LINES & DASHES", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.0
+        color: pdf.Color.hex(0x475569)
+        char_spacing: 0.8
+    })
+    page.line(left + 12.0, y1 + 36.0, left + card_w - 12.0, y1 + 36.0, pdf.Color.hex(0x0F172A), 1.5)
+    page.line(left + 12.0, y1 + 56.0, left + card_w - 12.0, y1 + 56.0, pdf.Color.hex(0x2563EB), 2.0, Array[float]{ 6.0, 4.0 })
+    page.line(left + 12.0, y1 + 76.0, left + card_w - 12.0, y1 + 76.0, pdf.Color.hex(0x16A34A), 2.0, Array[float]{ 2.0, 3.0 })
+    page.line(left + 12.0, y1 + 96.0, left + card_w - 12.0, y1 + 96.0, pdf.Color.hex(0x9333EA), 3.0, Array[float]{ 10.0, 3.0, 2.0, 3.0 })
+
+    // Card 2: Circles, Ellipses & Opacity (Venn overlap)
+    let c2x = left + card_w + 12.0
+    page.rounded_rect(c2x, y1, card_w, card_h, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xCBD5E1)
+        line_width: 0.75
+    })
+    page.text(c2x + 12.0, y1 + 10.0, "CIRCLES & OPACITY", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.0
+        color: pdf.Color.hex(0x475569)
+        char_spacing: 0.8
+    })
+    let vcx = c2x + card_w / 2.0
+    let vcy = y1 + 66.0
+    page.circle(vcx - 18.0, vcy, 28.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0x3B82F6)
+        fill_opacity: 0.55
+        stroke_color: pdf.Color.hex(0x1D4ED8)
+        line_width: 1.0
+    })
+    page.circle(vcx + 18.0, vcy, 28.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xEC4899)
+        fill_opacity: 0.55
+        stroke_color: pdf.Color.hex(0xBE185D)
+        line_width: 1.0
+    })
+    page.circle(vcx, vcy - 14.0, 22.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF59E0B)
+        fill_opacity: 0.45
+    })
+
+    // Card 3: Polygons & Custom Bezier Path
+    let c3x = left + (card_w + 12.0) * 2.0
+    page.rounded_rect(c3x, y1, card_w, card_h, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xCBD5E1)
+        line_width: 0.75
+    })
+    page.text(c3x + 12.0, y1 + 10.0, "PATHS & POLYGONS", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.0
+        color: pdf.Color.hex(0x475569)
+        char_spacing: 0.8
+    })
+    let tri = Array[pdf.Point]{
+        pdf.Point.new(c3x + 42.0, y1 + 36.0),
+        pdf.Point.new(c3x + 70.0, y1 + 94.0),
+        pdf.Point.new(c3x + 14.0, y1 + 94.0)
+    }
+    page.polygon(tri, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xDBEAFE)
+        stroke_color: pdf.Color.hex(0x2563EB)
+        line_width: 1.5
+        line_join: 1
+    })
+    let wave = pdf.Path.new()
+    wave.move_to(c3x + 82.0, y1 + 78.0)
+    wave.curve_to(c3x + 98.0, y1 + 30.0, c3x + 122.0, y1 + 104.0, c3x + card_w - 14.0, y1 + 48.0)
+    page.path(wave, pdf.DrawStyle {
+        stroke_color: pdf.Color.hex(0x0D9488)
+        line_width: 2.5
+        line_cap: 1
+    })
+    page.ellipse(c3x + 118.0, y1 + 72.0, 26.0, 14.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0x14B8A6)
+        fill_opacity: 0.25
+        stroke_color: pdf.Color.hex(0x0F766E)
+        line_width: 1.0
+    })
+
+    // Row 2: Gradients & Styled Banner Box
+    let y2: float = y1 + card_h + 18.0
+    let half_w: float = (cw - 16.0) / 2.0
+
+    // Linear gradient banner
+    let lg = pdf.LinearGradient.new(left, y2, left + half_w, y2 + 96.0, pdf.Color.hex(0x1D4ED8), pdf.Color.hex(0x7C3AED))
+    let banner_path = pdf.Path.new()
+    banner_path.rounded_rect(left, y2, half_w, 96.0, 8.0)
+    page.fill_path_linear_gradient(banner_path, lg)
+    page.text(left + 16.0, y2 + 22.0, "LINEAR GRADIENT CARD", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.5
+        color: pdf.Color.hex(0xBFDBFE)
+        char_spacing: 1.0
+    })
+    page.text(left + 16.0, y2 + 40.0, "Native PDF Type 2 Shading", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 14.0
+        color: pdf.Color.white()
+    })
+    page.text(left + 16.0, y2 + 62.0, "Smooth resolution-independent fills clipped to any Path.", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0xE0E7FF)
+    })
+
+    // Radial gradient + styled KPI card
+    let r2x = left + half_w + 16.0
+    page.rounded_rect(r2x, y2, half_w, 96.0, 8.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0x0F172A)
+        stroke_color: pdf.Color.hex(0x334155)
+        line_width: 1.0
+    })
+    let rg = pdf.RadialGradient {
+        x1: r2x + 48.0, y1: y2 + 44.0, r1: 4.0
+        x2: r2x + 54.0, y2: y2 + 48.0, r2: 34.0
+        stops: Array[pdf.ColorStop]{
+            pdf.ColorStop.new(0.0, pdf.Color.hex(0xFEF08A)),
+            pdf.ColorStop.new(0.45, pdf.Color.hex(0xF97316)),
+            pdf.ColorStop.new(1.0, pdf.Color.hex(0x9A3412))
+        }
+    }
+    let orb = pdf.Path.new()
+    orb.circle(r2x + 54.0, y2 + 48.0, 32.0)
+    page.fill_path_radial_gradient(orb, rg)
+
+    page.text(r2x + 100.0, y2 + 22.0, "RADIAL GRADIENT", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.5
+        color: pdf.Color.hex(0xFDBA74)
+        char_spacing: 1.0
+    })
+    page.text(r2x + 100.0, y2 + 40.0, "Multi-Stop Shading", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 13.5
+        color: pdf.Color.white()
+    })
+    page.text(r2x + 100.0, y2 + 60.0, "Type 3 stitching functions", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0xCBD5E1)
+    })
+    page.text(r2x + 100.0, y2 + 73.0, "for arbitrary color stops.", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0xCBD5E1)
+    })
+
+    // Bottom badge row with rotated pill
+    let y3: float = y2 + 114.0
+    page.rounded_rect(left, y3, cw, 44.0, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xEFF6FF)
+        stroke_color: pdf.Color.hex(0x93C5FD)
+        line_width: 0.75
+    })
+    page.filled_rect(left, y3, 4.0, 44.0, pdf.Color.hex(0x2563EB))
+    page.text(left + 16.0, y3 + 10.0, "2D Graphics State & Transforms", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.0
+        color: pdf.Color.hex(0x1E3A8A)
+    })
+    page.text(left + 16.0, y3 + 25.0, "Use page.save() / restore(), translate(), scale(), rotate(), and clip_path() around any drawing sequence.", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0x334155)
+    })
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "step-03-shapes")
+}
+
+// ============================================================================
+// STEP 4: Structured Table with Header, Zebra Rows & Totals
+// ============================================================================
+fn gen_step_04_table(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(595.28, 460.0)
+        margins: pdf.Margins.uniform(36.0)
+        footer_height: 18.0
+        footer_text: "Step 4 — Structured Tables with Zebra Striping, Colspan & Totals"
+    })
+
+    doc.heading("Quarterly Cloud Infrastructure Summary", 1, pdf.Color.hex(0x0F172A))
+    doc.paragraph(
+        "Fluent pdf.Table builder with fixed, auto, and weighted columns, alternating row striping, right-aligned currency figures, and a colspan totals row.",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 9.5
+            color: pdf.Color.hex(0x64748B)
+            line_height: 1.4
+        },
+        12.0
+    )
+
+    let tbl = pdf.Table.new()
+    tbl.column("Service / Component", 0.0, 3.0, pdf.TextAlign.left)
+    tbl.column_auto("Region", pdf.TextAlign.center)
+    tbl.column("Usage", 78.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Unit Rate", 72.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Amount", 84.0, 0.0, pdf.TextAlign.right)
+    tbl.header_bg(pdf.Color.hex(0x0F172A))
+    tbl.stripe_bg(pdf.Color.hex(0xF8FAFC))
+    tbl.border_style(pdf.TableBorderStyle.horizontal)
+    tbl.border_color(pdf.Color.hex(0xCBD5E1))
+    tbl.padding(8.0, 7.0)
+
+    tbl.row(Array[String]{ "Kubernetes Compute Cluster (c7g.2xlarge)", "eu-west-1", "1,440 h", "$0.29", "$417.60" })
+    tbl.row(Array[String]{ "Managed PostgreSQL Primary + Replica", "eu-west-1", "720 h", "$0.62", "$446.40" })
+    tbl.row(Array[String]{ "Object Storage & Automated Backups", "eu-central-1", "4.8 TB", "$23.00", "$110.40" })
+    tbl.row(Array[String]{ "Global CDN & Edge Egress Bandwidth", "global", "12.5 TB", "$18.50", "$231.25" })
+    tbl.row(Array[String]{ "Observability Logs & Metrics Retention", "eu-west-1", "850 GB", "$0.28", "$238.00" })
+
+    let total_label_style = pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.0
+        color: pdf.Color.hex(0x0F172A)
+    }
+    let total_val_style = pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 10.5
+        color: pdf.Color.hex(0x1D4ED8)
+    }
+    tbl.styled_row(Array[pdf.Cell]{
+        pdf.Cell.new("Total Monthly Infrastructure Cost", pdf.TextAlign.right, 4, total_label_style, pdf.Color.hex(0xEFF6FF)),
+        pdf.Cell.new("$1,443.65", pdf.TextAlign.right, 1, total_val_style, pdf.Color.hex(0xEFF6FF))
+    })
+
+    tbl.render(doc)
+
+    doc.callout(
+        "Tables automatically repeat their header row across page breaks (repeat_header: true) and support full, horizontal, outer, or none border styles.",
+        "Pagination Ready",
+        pdf.CalloutOptions.tip()
+    )
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "step-04-table")
+}
+
+// ============================================================================
+// STEP 5: Complete Polished Invoice / Report PDF (Hero Preview!)
+// ============================================================================
+fn gen_step_05_invoice(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a4()
+        margins: pdf.Margins { top: 46.0, right: 46.0, bottom: 54.0, left: 46.0 }
+        header_height: 0.0
+        footer_height: 28.0
+        auto_bookmarks: true
+        metadata: pdf.Metadata {
+            title: "Invoice #INV-2026-042"
+            author: "Acme Studio BV"
+            subject: "Software Engineering & Design Services"
+            creator: "valk-pdf"
+        }
+        footer: fn(page: pdf.Page, num: uint, total: uint) {
+            let y = page.height - 42.0
+            page.line(46.0, y - 8.0, page.width - 46.0, y - 8.0, pdf.Color.hex(0xE2E8F0), 0.75)
+            page.text(46.0, y, "Acme Studio BV  •  Herengracht 420, 1017 BZ Amsterdam  •  VAT NL001234567B01", pdf.TextStyle {
+                font: pdf.Font.helvetica
+                size: 8.0
+                color: pdf.Color.hex(0x64748B)
+            })
+            page.text_aligned(46.0, y, page.width - 92.0, "Page " + num + " of " + total, pdf.TextStyle {
+                font: pdf.Font.helvetica_bold
+                size: 8.0
+                color: pdf.Color.hex(0x475569)
+                align: pdf.TextAlign.right
+            })
+        }
+    })
+
+    let logo = doc.embed_pixels(24, 24, 4, make_brand_badge_rgba()) ! panic(E.message)
+    let page = doc.add_page()
+    let left = doc.content_left()
+    let cw = doc.content_width()
+
+    // Top gradient accent strip across the full page width
+    let top_grad = pdf.LinearGradient.new(0.0, 0.0, page.width, 0.0, pdf.Color.hex(0x1D4ED8), pdf.Color.hex(0x0EA5E9))
+    page.fill_linear_gradient(0.0, 0.0, page.width, 8.0, top_grad)
+
+    // Brand header
+    page.image(logo, left, 38.0, 34.0, 34.0)
+    page.text(left + 44.0, 38.0, "Acme Studio", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 18.0
+        color: pdf.Color.hex(0x0F172A)
+    })
+    page.text(left + 44.0, 59.0, "Systems Engineering & Document Automation", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0x64748B)
+    })
+
+    // Right-side INVOICE title + status pill
+    page.text_aligned(left, 36.0, cw, "INVOICE", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 24.0
+        color: pdf.Color.hex(0x0F172A)
+        align: pdf.TextAlign.right
+    })
+    let pill_w: float = 92.0
+    let pill_x = left + cw - pill_w
+    page.rounded_rect(pill_x, 64.0, pill_w, 18.0, 9.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xDCFCE7)
+        stroke_color: pdf.Color.hex(0x86EFAC)
+        line_width: 0.75
+    })
+    page.text_aligned(pill_x, 68.5, pill_w, "NET 30  •  OPEN", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 7.5
+        color: pdf.Color.hex(0x15803D)
+        align: pdf.TextAlign.center
+    })
+
+    // Billing & Metadata Card
+    let card_y: float = 102.0
+    let card_h: float = 96.0
+    page.rounded_rect(left, card_y, cw, card_h, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+
+    // Left column: Bill To
+    page.text(left + 16.0, card_y + 14.0, "BILL TO", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 7.5
+        color: pdf.Color.hex(0x64748B)
+        char_spacing: 1.0
+    })
+    page.text(left + 16.0, card_y + 28.0, "Nordic Cloud GmbH", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 12.0
+        color: pdf.Color.hex(0x0F172A)
+    })
+    page.text(left + 16.0, card_y + 45.0, "Friedrichstraße 123, 10117 Berlin, Germany", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.5
+        color: pdf.Color.hex(0x475569)
+    })
+    page.text(left + 16.0, card_y + 60.0, "Attn: Platform Engineering • billing@nordiccloud.example", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 9.0
+        color: pdf.Color.hex(0x64748B)
+    })
+    page.text(left + 16.0, card_y + 75.0, "VAT ID: DE298765432", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 8.5
+        color: pdf.Color.hex(0x64748B)
+    })
+
+    // Vertical divider inside card
+    let div_x = left + cw - 196.0
+    page.line(div_x, card_y + 14.0, div_x, card_y + card_h - 14.0, pdf.Color.hex(0xE2E8F0), 0.75)
+
+    // Right column: Invoice metadata
+    let mx = div_x + 16.0
+    let mv_w: float = 164.0
+    page.text(mx, card_y + 16.0, "Invoice No.", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 8.5, color: pdf.Color.hex(0x64748B) })
+    page.text_aligned(mx, card_y + 16.0, mv_w, "INV-2026-042", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 9.0, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    page.text(mx, card_y + 34.0, "Issue Date", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 8.5, color: pdf.Color.hex(0x64748B) })
+    page.text_aligned(mx, card_y + 34.0, mv_w, "2026-11-20", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    page.text(mx, card_y + 52.0, "Due Date", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 8.5, color: pdf.Color.hex(0x64748B) })
+    page.text_aligned(mx, card_y + 52.0, mv_w, "2026-12-20", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    page.text(mx, card_y + 70.0, "Reference", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 8.5, color: pdf.Color.hex(0x64748B) })
+    page.text_aligned(mx, card_y + 70.0, mv_w, "PO-2026-Q4-88", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x2563EB), align: pdf.TextAlign.right })
+
+    // KPI Strip (3 compact summary tiles)
+    let kpi_y = card_y + card_h + 16.0
+    let kpi_gap: float = 12.0
+    let kpi_w = (cw - kpi_gap * 2.0) / 3.0
+    let kpi_h: float = 48.0
+
+    // Tile 1
+    page.rounded_rect(left, kpi_y, kpi_w, kpi_h, 5.0, pdf.DrawStyle {
+        fill_color: pdf.Color.white()
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    page.text(left + 12.0, kpi_y + 10.0, "TOTAL HOURS", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 7.5, color: pdf.Color.hex(0x64748B), char_spacing: 0.8 })
+    page.text(left + 12.0, kpi_y + 24.0, "42.0 hrs", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 13.0, color: pdf.Color.hex(0x0F172A) })
+
+    // Tile 2
+    let k2x = left + kpi_w + kpi_gap
+    page.rounded_rect(k2x, kpi_y, kpi_w, kpi_h, 5.0, pdf.DrawStyle {
+        fill_color: pdf.Color.white()
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    page.text(k2x + 12.0, kpi_y + 10.0, "CURRENCY", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 7.5, color: pdf.Color.hex(0x64748B), char_spacing: 0.8 })
+    page.text(k2x + 12.0, kpi_y + 24.0, "EUR (€)", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 13.0, color: pdf.Color.hex(0x0F172A) })
+
+    // Tile 3 (highlighted Total Due)
+    let k3x = left + (kpi_w + kpi_gap) * 2.0
+    page.rounded_rect(k3x, kpi_y, kpi_w, kpi_h, 5.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xEFF6FF)
+        stroke_color: pdf.Color.hex(0x93C5FD)
+        line_width: 0.75
+    })
+    page.text(k3x + 12.0, kpi_y + 10.0, "AMOUNT DUE", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 7.5, color: pdf.Color.hex(0x1D4ED8), char_spacing: 0.8 })
+    page.text(k3x + 12.0, kpi_y + 24.0, "€7,078.50", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 13.5, color: pdf.Color.hex(0x1D4ED8) })
+
+    // Itemized Services Table
+    doc.cursor_y = kpi_y + kpi_h + 20.0
+
+    let tbl = pdf.Table.new()
+    tbl.column("Description", 0.0, 3.4, pdf.TextAlign.left)
+    tbl.column("Qty", 52.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Unit Rate", 80.0, 0.0, pdf.TextAlign.right)
+    tbl.column("Amount", 86.0, 0.0, pdf.TextAlign.right)
+    tbl.header_bg(pdf.Color.hex(0x0F172A))
+    tbl.stripe_bg(pdf.Color.hex(0xF8FAFC))
+    tbl.border_style(pdf.TableBorderStyle.horizontal)
+    tbl.border_color(pdf.Color.hex(0xE2E8F0))
+    tbl.padding(8.0, 8.0)
+
+    tbl.row(Array[String]{ "Backend API Architecture & Performance Audit — Core Billing Services", "16 h", "€140.00", "€2,240.00" })
+    tbl.row(Array[String]{ "Automated PDF Invoice & Reporting Pipeline (valk-pdf integration)", "12 h", "€140.00", "€1,680.00" })
+    tbl.row(Array[String]{ "Zero-Allocation Streaming Export & Memory Profiling", "6 h", "€145.00", "€870.00" })
+    tbl.row(Array[String]{ "Load Testing, CI Verification & Production Deployment Runbook", "4 h", "€125.00", "€500.00" })
+    tbl.row(Array[String]{ "Q4 Infrastructure & Security Advisory Workshop", "4 h", "€140.00", "€560.00" })
+
+    tbl.render(doc)
+
+    // Right-aligned Totals Box
+    let sum_w: float = 230.0
+    let sum_x = left + cw - sum_w
+    let sy = doc.cursor_y + 4.0
+
+    page.rounded_rect(sum_x, sy, sum_w, 102.0, 6.0, pdf.DrawStyle {
+        fill_color: pdf.Color.hex(0xF8FAFC)
+        stroke_color: pdf.Color.hex(0xE2E8F0)
+        line_width: 0.75
+    })
+    let sx = sum_x + 14.0
+    let sw = sum_w - 28.0
+    page.text(sx, sy + 14.0, "Subtotal", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x475569) })
+    page.text_aligned(sx, sy + 14.0, sw, "€5,850.00", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    page.text(sx, sy + 34.0, "Discount (0%)", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x475569) })
+    page.text_aligned(sx, sy + 34.0, sw, "€0.00", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x64748B), align: pdf.TextAlign.right })
+
+    page.text(sx, sy + 54.0, "VAT (21%)", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x475569) })
+    page.text_aligned(sx, sy + 54.0, sw, "€1,228.50", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.5, color: pdf.Color.hex(0x0F172A), align: pdf.TextAlign.right })
+
+    page.line(sx, sy + 72.0, sx + sw, sy + 72.0, pdf.Color.hex(0xCBD5E1), 0.75)
+
+    page.text(sx, sy + 81.0, "Total Due", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 11.5, color: pdf.Color.hex(0x0F172A) })
+    page.text_aligned(sx, sy + 81.0, sw, "€7,078.50", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 12.0, color: pdf.Color.hex(0x1D4ED8), align: pdf.TextAlign.right })
+
+    // Left-side bank & remittance details aligned with totals box
+    let bank_w = cw - sum_w - 20.0
+    page.text(left, sy + 4.0, "BANK REMITTANCE", pdf.TextStyle {
+        font: pdf.Font.helvetica_bold
+        size: 8.0
+        color: pdf.Color.hex(0x64748B)
+        char_spacing: 0.9
+    })
+    page.text(left, sy + 20.0, "Account Holder: Acme Studio BV", pdf.TextStyle { font: pdf.Font.helvetica_bold, size: 9.5, color: pdf.Color.hex(0x0F172A) })
+    page.text(left, sy + 35.0, "IBAN: NL91 ABNA 0417 1643 00", pdf.TextStyle { font: pdf.Font.courier_bold, size: 9.0, color: pdf.Color.hex(0x1E293B) })
+    page.text(left, sy + 50.0, "BIC / SWIFT: ABNANL2A", pdf.TextStyle { font: pdf.Font.helvetica, size: 9.0, color: pdf.Color.hex(0x475569) })
+    page.text_wrapped(left, sy + 68.0, bank_w, "Please include reference INV-2026-042 on your wire transfer for automatic reconciliation.", pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 8.5
+        color: pdf.Color.hex(0x64748B)
+        line_height: 1.4
+    })
+
+    // Payment note callout at bottom
+    doc.cursor_y = sy + 122.0
+    doc.callout_rich(Array[pdf.Span]{
+        pdf.Span.plain("Questions about this invoice? Contact ", 9.5, pdf.Color.hex(0x1E293B)),
+        pdf.Span.bold("accounts@acme.example", 9.5, pdf.Color.hex(0x1D4ED8)),
+        pdf.Span.plain(" or review your billing portal at ", 9.5, pdf.Color.hex(0x1E293B)),
+        pdf.Span.link("acme.example/billing", "https://acme.example/billing"),
+        pdf.Span.plain(". Thank you for partnering with Acme Studio!", 9.5, pdf.Color.hex(0x1E293B))
+    }, "Payment Terms & Support", pdf.CalloutOptions.info())
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "step-05-invoice")
+}
+
+// ============================================================================
+// GALLERY 1: Flow Components (Callouts, Code Blocks & Nested Lists)
+// ============================================================================
+fn gen_gallery_flow(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.custom(595.28, 520.0)
+        margins: pdf.Margins.uniform(36.0)
+        footer_height: 18.0
+        footer_text: "Gallery — Callouts, Code Blocks & Nested Lists"
+    })
+
+    doc.heading("Rich Flow Components", 1, pdf.Color.hex(0x0F172A))
+
+    doc.code_block(
+        "use pdf\n\nfn main() {\n    let doc = pdf.Document.new(pdf.DocumentOptions { compress: true })\n    doc.heading(\"Release Report\", 1)\n    doc.write_file(\"report.pdf\") ! panic(E.message)\n}",
+        pdf.CodeBlockOptions {
+            title: "main.valk"
+            line_numbers: true
+        }
+    )
+
+    doc.callout("Built-in info, tip, warning, and danger callout presets keep key notes visually distinct.", "Tip — Callout Presets", pdf.CalloutOptions.tip())
+    doc.callout("Enable FlateDecode compression (compress: true) in production to reduce PDF sizes by 60–80%.", "Warning — Stream Compression", pdf.CalloutOptions.warning())
+
+    doc.heading("Nested Outlines & Lists", 3, pdf.Color.hex(0x1E293B))
+    doc.nested_list(Array[pdf.ListItem]{
+        pdf.ListItem.new("Document Pipeline", Array[pdf.ListItem]{
+            pdf.ListItem.new("Parse invoice items and compute totals"),
+            pdf.ListItem.new("Embed company logo with automatic deduplication")
+        }, true),
+        pdf.ListItem.new("Zero-Allocation Export", Array[pdf.ListItem]{
+            pdf.ListItem.new("Stream directly via doc.write_into(writer)"),
+            pdf.ListItem.new("Reuse a single ByteBuffer across requests")
+        }, false)
+    }, false, pdf.TextStyle {
+        font: pdf.Font.helvetica
+        size: 10.0
+        color: pdf.Color.hex(0x334155)
+        line_height: 1.4
+    })
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "gallery-flow")
+}
+
+// ============================================================================
+// GALLERY 2: Multi-Column Layout, Headers/Footers & Watermarks
+// ============================================================================
+fn gen_gallery_multicolumn(tmp_dir: String, out_dir: String) {
+    let doc = pdf.Document.new(pdf.DocumentOptions {
+        page_size: pdf.PageSize.a5().landscape()
+        margins: pdf.Margins.uniform(36.0)
+        header_height: 22.0
+        footer_height: 20.0
+        header_text: "VALK-PDF TECHNICAL BRIEF  •  MULTI-COLUMN & WATERMARK"
+        footer_text: "Confidential Draft  •  Page {page} of {pages}"
+        watermark_text: "DRAFT"
+        watermark_options: pdf.WatermarkOptions {
+            size: 72.0
+            opacity: 0.14
+            angle: -38.0
+            color: pdf.Color.hex(0xDC2626)
+        }
+    })
+
+    doc.heading("Two-Column Editorial Layout", 1, pdf.Color.hex(0x0F172A))
+    doc.hr(pdf.Color.hex(0xCBD5E1), 0.75, 2.0, 10.0)
+
+    doc.begin_columns(2, 22.0)
+
+    doc.heading("1. Streaming Flow Engine", 3, pdf.Color.hex(0x1D4ED8))
+    doc.paragraph(
+        "Multi-column regions work seamlessly with every high-level flow helper: headings, paragraphs, rich inline spans, lists, code blocks, callouts, and images automatically conform to the active column width.",
+        pdf.TextStyle {
+            font: pdf.Font.times_roman
+            size: 10.0
+            color: pdf.Color.hex(0x1E293B)
+            align: pdf.TextAlign.justify
+            line_height: 1.42
+        }
+    )
+    doc.paragraph(
+        "Use doc.keep_together() around a heading and its opening paragraph so sections never orphan at the bottom of a column or page.",
+        pdf.TextStyle {
+            font: pdf.Font.times_roman
+            size: 10.0
+            color: pdf.Color.hex(0x1E293B)
+            align: pdf.TextAlign.justify
+            line_height: 1.42
+        }
+    )
+
+    doc.next_column()
+
+    doc.heading("2. Watermarks & Overlays", 3, pdf.Color.hex(0x1D4ED8))
+    doc.paragraph(
+        "Diagonal watermarks and custom background closures render behind page content using PDF ExtGState alpha blending, while header and footer templates interpolate {page} and {pages} automatically.",
+        pdf.TextStyle {
+            font: pdf.Font.times_roman
+            size: 10.0
+            color: pdf.Color.hex(0x1E293B)
+            align: pdf.TextAlign.justify
+            line_height: 1.42
+        }
+    )
+    doc.callout(
+        "Call doc.end_columns() to return to full-width flow below the tallest column.",
+        "Column Sync",
+        pdf.CalloutOptions.info()
+    )
+
+    doc.end_columns()
+    doc.hr(pdf.Color.hex(0xE2E8F0), 0.75, 4.0, 10.0)
+    doc.paragraph(
+        "Full-width flow automatically resumes below the tallest column once end_columns() is called — ideal for technical briefs, newsletters, release notes, and executive summaries.",
+        pdf.TextStyle {
+            font: pdf.Font.helvetica
+            size: 9.5
+            color: pdf.Color.hex(0x475569)
+            line_height: 1.4
+        },
+        0.0
+    )
+
+    draw_page_frame(doc.current_page())
+    render_pdf_to_png(doc, tmp_dir, out_dir, "gallery-multicolumn")
+}
+
+fn main() {
+    let tmp_dir = "/tmp/valk-pdf-site-gen"
+    let out_dir = "site/images"
+
+    fs.create_dir(tmp_dir) ! {}
+    fs.create_dir("site") ! {}
+    fs.create_dir(out_dir) ! {}
+
+    println("Generating real valk-pdf documentation screenshots...")
+    gen_step_01_hello(tmp_dir, out_dir)
+    gen_step_02_typography(tmp_dir, out_dir)
+    gen_step_03_shapes(tmp_dir, out_dir)
+    gen_step_04_table(tmp_dir, out_dir)
+    gen_step_05_invoice(tmp_dir, out_dir)
+    gen_gallery_flow(tmp_dir, out_dir)
+    gen_gallery_multicolumn(tmp_dir, out_dir)
+
+    fs.delete_all(tmp_dir) ! {}
+    println("Done! Generated 7 crisp PNG screenshots in " + out_dir)
+}

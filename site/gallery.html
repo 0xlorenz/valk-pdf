@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Feature &amp; Layout Examples — valk-pdf</title>
+  <meta name="description" content="Visual gallery of valk-pdf capabilities rendered from real PDFs: typography, vector shapes, gradients, tables, callouts, multi-column watermarks, and invoices." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">PDF</span>
+          <span>valk-pdf</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html">Tutorial</a>
+        <a href="gallery.html" class="active">Examples</a>
+        <a href="https://github.com/0xlorenz/valk-pdf" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Project Setup</a>
+        <a href="tutorial.html#step-1"><span class="step-n">1</span> Hello, PDF</a>
+        <a href="tutorial.html#step-2"><span class="step-n">2</span> Typography &amp; Alignment</a>
+        <a href="tutorial.html#step-3"><span class="step-n">3</span> Vector Shapes &amp; Boxes</a>
+        <a href="tutorial.html#step-4"><span class="step-n">4</span> Structured Tables</a>
+        <a href="tutorial.html#step-5"><span class="step-n">5</span> Complete Invoice PDF</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Feature Examples</div>
+        <a href="#typography" class="active">Typography &amp; Rich Text</a>
+        <a href="#vectors">Vector Shapes &amp; Gradients</a>
+        <a href="#tables">Tables &amp; Colspan Totals</a>
+        <a href="#flow">Callouts, Code &amp; Lists</a>
+        <a href="#multicolumn">Multi-Column &amp; Watermarks</a>
+        <a href="#invoice">Invoice Template</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-pdf/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-pdf" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">FEATURE &amp; LAYOUT EXAMPLES</div>
+          <h1>Rendered PDF Showcase</h1>
+          <p>
+            Every screenshot below is rasterized directly from a real PDF built by <code>valk-pdf</code>.
+            Use the sidebar to jump to a feature, or filter by category below.
+          </p>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Filter examples by category">
+          <button type="button" class="filter-btn active" data-filter="all">All (6)</button>
+          <button type="button" class="filter-btn" data-filter="typography">Typography</button>
+          <button type="button" class="filter-btn" data-filter="graphics">Vector Graphics</button>
+          <button type="button" class="filter-btn" data-filter="tables">Tables</button>
+          <button type="button" class="filter-btn" data-filter="layout">Page Layout</button>
+          <button type="button" class="filter-btn" data-filter="templates">Templates</button>
+        </div>
+
+        <!-- 1. TYPOGRAPHY -->
+        <section id="typography" class="doc-section widget-item" data-cat="typography">
+          <div class="section-heading">
+            <h2>Typography, Font Families &amp; Rich Inline Spans</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/src/layout.valk" target="_blank" rel="noopener">src/layout.valk ↗</a>
+          </div>
+          <p>All 14 standard PDF Type1 fonts plus subsetted TrueType (<code>.ttf</code>) Unicode fonts with <code>kern</code> kerning, rich inline <code>Span</code>s (bold, italic, code pills, clickable links), character spacing, decorations, and full justification.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-02-typography.png" alt="Rendered PDF showcasing headings, FontFamily presets, rich inline spans, alignment modes, and justified text" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Rich inline spans &amp; justification</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">doc.rich_paragraph(Array[pdf.Span]{
+    pdf.Span.plain("Mix inline styles: "),
+    pdf.Span.bold("strong emphasis"),
+    pdf.Span.plain(", "),
+    pdf.Span.code("doc.rich_paragraph()"),
+    pdf.Span.plain(", and "),
+    pdf.Span.link("0xlorenz.github.io/valk-pdf", "https://0xlorenz.github.io/valk-pdf/")
+})
+
+doc.paragraph(body, pdf.TextStyle {
+    font: pdf.Font.times_roman
+    size: 10.5
+    align: pdf.TextAlign.justify
+    line_height: 1.45
+})</code></pre>
+          </div>
+        </section>
+
+        <!-- 2. VECTOR GRAPHICS -->
+        <section id="vectors" class="doc-section widget-item" data-cat="graphics">
+          <div class="section-heading">
+            <h2>Vector Shapes, Opacity &amp; Native PDF Gradients</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/src/draw.valk" target="_blank" rel="noopener">src/draw.valk ↗</a>
+          </div>
+          <p>Direct zero-alloc primitives (<code>line</code>, <code>rounded_rect</code>, <code>circle</code>, <code>ellipse</code>, <code>polygon</code>), reusable cubic/quadratic Bezier <code>Path</code>s, <code>/ExtGState</code> fill/stroke opacity, 2D transforms, clipping, and Type 2/3 linear &amp; radial shading gradients.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-03-shapes.png" alt="Rendered PDF showing dashed lines, translucent overlapping circles, Bezier curve, linear gradient card, and radial gradient orb" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Linear &amp; radial gradient paths</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let lg = pdf.LinearGradient.new(x, y, x + w, y + h, pdf.Color.hex(0x1D4ED8), pdf.Color.hex(0x7C3AED))
+let card = pdf.Path.new()
+card.rounded_rect(x, y, w, h, 8.0)
+page.fill_path_linear_gradient(card, lg)
+
+let rg = pdf.RadialGradient {
+    x1: cx - 6.0, y1: cy - 4.0, r1: 4.0
+    x2: cx, y2: cy, r2: 34.0
+    stops: Array[pdf.ColorStop]{
+        pdf.ColorStop.new(0.0, pdf.Color.hex(0xFEF08A)),
+        pdf.ColorStop.new(0.45, pdf.Color.hex(0xF97316)),
+        pdf.ColorStop.new(1.0, pdf.Color.hex(0x9A3412))
+    }
+}
+let orb = pdf.Path.new()
+orb.circle(cx, cy, 32.0)
+page.fill_path_radial_gradient(orb, rg)</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. TABLES -->
+        <section id="tables" class="doc-section widget-item" data-cat="tables">
+          <div class="section-heading">
+            <h2>Structured Tables, Zebra Striping &amp; Colspan Totals</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/src/table.valk" target="_blank" rel="noopener">src/table.valk ↗</a>
+          </div>
+          <p>Mix fixed, percentage (<code>column_percent</code>), content-fitted (<code>column_auto</code>), and proportional columns with alternating zebra stripes, border presets (<code>full</code>, <code>horizontal</code>, <code>outer</code>, <code>none</code>), <code>colspan</code>/<code>rowspan</code>, oversized-row splitting, and repeating continuation headers.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/step-04-table.png" alt="Rendered PDF showing Quarterly Cloud Infrastructure Summary table with zebra stripes and colspan total row" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Table builder with colspan total row</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let tbl = pdf.Table.new()
+tbl.column("Service / Component", 0.0, 3.0, pdf.TextAlign.left)
+tbl.column_auto("Region", pdf.TextAlign.center)
+tbl.column("Usage", 78.0, 0.0, pdf.TextAlign.right)
+tbl.column("Amount", 84.0, 0.0, pdf.TextAlign.right)
+tbl.header_bg(pdf.Color.hex(0x0F172A))
+tbl.stripe_bg(pdf.Color.hex(0xF8FAFC))
+tbl.border_style(pdf.TableBorderStyle.horizontal)
+
+tbl.row(Array[String]{ "Kubernetes Compute Cluster", "eu-west-1", "1,440 h", "$417.60" })
+tbl.styled_row(Array[pdf.Cell]{
+    pdf.Cell.new("Total Monthly Cost", pdf.TextAlign.right, 3, bold_style, pdf.Color.hex(0xEFF6FF)),
+    pdf.Cell.new("$1,443.65", pdf.TextAlign.right, 1, accent_style, pdf.Color.hex(0xEFF6FF))
+})
+tbl.render(doc)</code></pre>
+          </div>
+        </section>
+
+        <!-- 4. FLOW COMPONENTS -->
+        <section id="flow" class="doc-section widget-item" data-cat="layout">
+          <div class="section-heading">
+            <h2>Code Blocks, Callout Presets &amp; Nested Lists</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/src/flow.valk" target="_blank" rel="noopener">src/flow.valk ↗</a>
+          </div>
+          <p>High-level documentation components built straight into <code>Document</code>: titled monospace <code>code_block</code>s with line numbers and multi-page splitting, <code>info</code>/<code>tip</code>/<code>warning</code>/<code>danger</code> callout boxes, arbitrarily nested bulleted &amp; numbered lists, and <code>keep_together()</code> blocks.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/gallery-flow.png" alt="Rendered PDF showing titled code block with line numbers, tip and warning callouts, and nested ordered and unordered lists" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>code_block, callout &amp; nested_list</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">doc.code_block("use pdf\n\nfn main() {\n    let doc = pdf.Document.new()\n}", pdf.CodeBlockOptions {
+    title: "main.valk"
+    line_numbers: true
+})
+
+doc.callout("Built-in info, tip, warning, and danger presets.", "Tip", pdf.CalloutOptions.tip())
+
+doc.nested_list(Array[pdf.ListItem]{
+    pdf.ListItem.new("Document Pipeline", Array[pdf.ListItem]{
+        pdf.ListItem.new("Parse invoice items and compute totals"),
+        pdf.ListItem.new("Embed company logo with automatic deduplication")
+    }, true)
+})</code></pre>
+          </div>
+        </section>
+
+        <!-- 5. MULTI-COLUMN & WATERMARKS -->
+        <section id="multicolumn" class="doc-section widget-item" data-cat="layout">
+          <div class="section-heading">
+            <h2>Multi-Column Flow, Headers/Footers &amp; Watermarks</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/src/document.valk" target="_blank" rel="noopener">src/document.valk ↗</a>
+          </div>
+          <p>Switch seamlessly between full-width and multi-column regions with <code>begin_columns()</code>, <code>next_column()</code>, and <code>end_columns()</code>. Layer semi-transparent diagonal watermarks or custom background callbacks behind every page while interpolating <code>{page}</code> and <code>{pages}</code> in headers and footers.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame">
+              <img src="images/gallery-multicolumn.png" alt="Rendered PDF showing two-column editorial layout, running header and footer, callout box, and diagonal red DRAFT watermark" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Multi-column layout &amp; watermark</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let doc = pdf.Document.new(pdf.DocumentOptions {
+    header_height: 22.0
+    footer_height: 20.0
+    header_text: "VALK-PDF TECHNICAL BRIEF  •  MULTI-COLUMN &amp; WATERMARK"
+    footer_text: "Confidential Draft  •  Page {page} of {pages}"
+    watermark_text: "DRAFT"
+    watermark_options: pdf.WatermarkOptions {
+        size: 72.0, opacity: 0.14, angle: -38.0, color: pdf.Color.hex(0xDC2626)
+    }
+})
+
+doc.begin_columns(2, 22.0)
+doc.heading("1. Streaming Flow Engine", 3)
+doc.paragraph("Column one flows cleanly inside the active column width...")
+doc.next_column()
+doc.heading("2. Watermarks &amp; Overlays", 3)
+doc.paragraph("Column two automatically wraps alongside column one...")
+doc.end_columns()</code></pre>
+          </div>
+        </section>
+
+        <!-- 6. INVOICE TEMPLATE -->
+        <section id="invoice" class="doc-section widget-item" data-cat="templates">
+          <div class="section-heading">
+            <h2>Complete A4 Invoice Template</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-pdf/blob/main/example/main.valk" target="_blank" rel="noopener">example/main.valk ↗</a>
+          </div>
+          <p>Production billing template combining direct page positioning (gradient top banner, embedded RGBA logo, billing card, KPI tiles, totals card) with automatic flow layout (itemized table, rich callout) and custom per-page footer callbacks.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame pdf-frame pdf-tall">
+              <img src="images/step-05-invoice.png" alt="Rendered A4 Invoice Template with Acme Studio header, billing details, KPI cards, itemized table, bank remittance, totals, and footer" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Streaming export &amp; custom footer</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Stream straight to a file or reusable ByteBuffer without buffering the whole PDF
+doc.write_file("invoice.pdf") ! panic(E.message)
+
+// Or zero-copy streaming into any HTTP response Writer:
+// doc.write_into(response_writer) ! panic(E.message)</code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-pdf/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">Full API Docs</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
