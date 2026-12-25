@@ -16,7 +16,7 @@ vman install github.com/0xlorenz/valk-pdf
 
 ## Quick start
 
-```rust
+```v
 use pdf
 
 fn main() {
